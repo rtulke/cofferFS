@@ -45,6 +45,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.104"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4.6.6", features = ["derive"] }
 clap_complete = "4.6.6"
 # Default features on purpose: fuser's pure-Rust mount talks to the
@@ -54,10 +55,12 @@ clap_complete = "4.6.6"
 # "fuse: warning: library too old" on distros with libfuse < 3.17,
 # because fuser hands fuse_session_new() an ops struct sized for 3.17.
 fuser = "0.18.0"
+hmac = "0.13.0"
 libc = "0.2.189"
 nix = { version = "0.32.0", features = ["fs"] }
 rpassword = "7.5.4"
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
+sha2 = "0.11.2"
 zeroize = "1"
 
 [profile.release]

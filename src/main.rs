@@ -3,7 +3,9 @@ mod config;
 mod db;
 mod fs;
 mod ipc;
+mod kdf;
 mod progress;
+mod secret;
 
 use anyhow::{bail, Context, Result};
 use config::{Config, Vault};
@@ -40,6 +42,22 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Require this file in addition to the password to open the
+        /// container (a second factor). Any existing file works; if FILE
+        /// does not exist it is created with random content. Keep a copy:
+        /// without it the container cannot be opened
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+        /// How the key is derived from the password: `argon2id` (default,
+        /// memory-hard) or `pbkdf2`, for a container that coffer 0.2.2 or
+        /// older must still be able to open
+        #[arg(long, value_enum, value_name = "KDF", default_value = "argon2id")]
+        kdf: KdfChoice,
+        /// Memory Argon2id uses for every password check: 64M, 128M, 256M
+        /// (default), 512M, 1G or 2G. More costs an attacker more and needs
+        /// that much free RAM on every machine that opens the container
+        #[arg(long, value_name = "SIZE")]
+        kdf_memory: Option<String>,
         /// Also register the new container under this alias in ~/.coffer/config
         /// (together with --mountpoint), so `coffer mount ALIAS` works from then on
         #[arg(long, value_name = "ALIAS", requires = "mountpoint")]
@@ -80,6 +98,10 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Second factor: the file this container was created with via
+        /// `create --keyfile`; it opens only with both
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
         /// Mount read-only: the container is opened read-only and every
         /// write is refused with EROFS (also: --ro)
         #[arg(short = 'r', long, visible_alias = "ro")]
@@ -125,6 +147,10 @@ enum Cmd {
         /// Default --password-command for `coffer mount ALIAS`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Default --keyfile for this vault, for `coffer mount ALIAS` and
+        /// every other command given the alias
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
         /// Default --log for `coffer mount ALIAS`
         #[arg(long, value_name = "FILE")]
         log_file: Option<PathBuf>,
@@ -153,6 +179,10 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Second factor: the file this container was created with via
+        /// `create --keyfile`; it opens only with both
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
     },
     /// Make a consistent copy (safe even while mounted)
     Backup {
@@ -166,6 +196,10 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Second factor: the file this container was created with via
+        /// `create --keyfile`; it opens only with both
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
     },
     /// Change the container password
     Passwd {
@@ -178,6 +212,16 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// The keyfile the container needs now, if it has one
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+        /// Switch to this keyfile (created with random content if it does
+        /// not exist) - also the way to add one to a container without
+        #[arg(long, value_name = "FILE", conflicts_with = "remove_keyfile")]
+        new_keyfile: Option<PathBuf>,
+        /// Drop the keyfile: afterwards the password alone opens the container
+        #[arg(long)]
+        remove_keyfile: bool,
         /// Read the new password from this file instead of prompting
         #[arg(long)]
         new_password_file: Option<PathBuf>,
@@ -193,6 +237,10 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Second factor: the file this container was created with via
+        /// `create --keyfile`; it opens only with both
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
     },
     /// Reclaim disk space after deletions (VACUUM); refuses to run against a mounted container
     Compact {
@@ -205,12 +253,55 @@ enum Cmd {
         /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
         #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
         password_command: Option<String>,
+        /// Second factor: the file this container was created with via
+        /// `create --keyfile`; it opens only with both
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+    },
+    /// Move a container to Argon2id key derivation (container format 3).
+    /// Writes a re-keyed copy, verifies it, and only then puts it in place;
+    /// the container as it was is kept beside it
+    Upgrade {
+        /// Container file, or the alias of a registered vault
+        file: String,
+        /// Read the password from this file instead of prompting
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// Run this shell command and use the first line of its output as the
+        /// password, e.g. `secret-tool lookup coffer work` or `pass show coffer/work`
+        #[arg(long, value_name = "CMD", conflicts_with = "password_file")]
+        password_command: Option<String>,
+        /// The keyfile the container needs, if it has one
+        #[arg(long, value_name = "FILE")]
+        keyfile: Option<PathBuf>,
+        /// Memory for Argon2id: 64M, 128M, 256M (default), 512M, 1G or 2G.
+        /// Also changes it for a container that already uses Argon2id
+        #[arg(long, value_name = "SIZE")]
+        kdf_memory: Option<String>,
     },
     /// Print a shell completion script to stdout
     Completions {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum KdfChoice {
+    Argon2id,
+    Pbkdf2,
+}
+
+/// `--kdf` and `--kdf-memory` as one decision.
+fn kdf_from_flags(choice: KdfChoice, memory: Option<&str>) -> Result<db::Kdf> {
+    match (choice, memory) {
+        (KdfChoice::Pbkdf2, None) => Ok(db::Kdf::Pbkdf2),
+        (KdfChoice::Pbkdf2, Some(_)) => bail!("--kdf-memory only applies to --kdf argon2id"),
+        (KdfChoice::Argon2id, None) => Ok(db::Kdf::Argon2id(kdf::Argon2Params::default())),
+        (KdfChoice::Argon2id, Some(m)) => {
+            Ok(db::Kdf::Argon2id(kdf::Argon2Params::with_memory(parse_size(m).context("--kdf-memory")?)?))
+        }
+    }
 }
 
 fn parse_size(s: &str) -> Result<u64> {
@@ -346,6 +437,105 @@ fn read_password_from_command(cmd: &str) -> Result<Zeroizing<String>> {
     Ok(pw)
 }
 
+/// The passphrase the container is keyed with: the password alone, or the
+/// password folded together with a keyfile (see secret.rs). The keyfile is
+/// read first, so a wrong path fails before anyone has typed a password.
+fn read_secret(
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+    confirm: bool,
+) -> Result<Zeroizing<String>> {
+    let keyfile = keyfile.map(load_keyfile).transpose()?;
+    let password = read_password_source(password_file, password_command, confirm)?;
+    Ok(with_keyfile(password, keyfile.as_ref()))
+}
+
+fn with_keyfile(password: Zeroizing<String>, keyfile: Option<&secret::KeyfileHash>) -> Zeroizing<String> {
+    match keyfile {
+        Some(hash) => secret::combine(&password, hash),
+        None => password,
+    }
+}
+
+fn load_keyfile(path: &Path) -> Result<secret::KeyfileHash> {
+    if !path.exists() {
+        bail!("keyfile {}: no such file", path.display());
+    }
+    warn_if_world_readable(path);
+    secret::hash_keyfile(path)
+}
+
+/// A container cannot be its own keyfile, nor can anything SQLite keeps
+/// beside it: keying rewrites those files, so the keyfile they were when
+/// they were hashed is gone the moment the container is written - at the
+/// latest when the write-ahead log is folded in, after every check has
+/// passed. Refused where a container is bound to a keyfile.
+fn refuse_container_as_keyfile(keyfile: &Path, container: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let same = |a: &Path, b: &Path| {
+        let identity = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        match (identity(a), identity(b)) {
+            (Some(a), Some(b)) => a == b,
+            // Not both there yet (create): the same path is the same file.
+            _ => matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(a), Ok(b)) if a == b),
+        }
+    };
+    if std::iter::once(container.to_path_buf()).chain(side_files(container)).any(|part| same(keyfile, &part)) {
+        bail!(
+            "{} is the container itself (or one of its own files) - it cannot be its own keyfile",
+            keyfile.display()
+        );
+    }
+    Ok(())
+}
+
+/// The passphrase as a later command will compute it: the keyfile read
+/// from disk again, not the hash taken earlier. What `create` and `passwd`
+/// verify with - a keyfile that is not the same on a second read (one that
+/// is being written, or the container itself) must fail here, while there
+/// is still a way back, and not the next time the user needs their data.
+fn secret_from_disk(password: &Zeroizing<String>, keyfile: Option<&Path>) -> Result<Zeroizing<String>> {
+    let hash = keyfile.map(secret::hash_keyfile).transpose()?;
+    Ok(with_keyfile(password.clone(), hash.as_ref()))
+}
+
+/// For `create --keyfile` and `passwd --new-keyfile`, the two places that
+/// bind a container to a keyfile: one that does not exist yet is generated.
+/// Called only once the password is in hand, so an aborted prompt leaves no
+/// stray keyfile behind.
+fn load_or_generate_keyfile(path: &Path) -> Result<secret::KeyfileHash> {
+    if !path.exists() {
+        secret::generate_keyfile(path)?;
+        println!(
+            "coffer: generated keyfile {0} - keep a copy somewhere safe: without it the \
+container cannot be opened, not even with the right password",
+            path.display()
+        );
+    }
+    load_keyfile(path)
+}
+
+/// A warning, never a refusal: the choice of password stays the user's.
+fn warn_if_weak(password: &str) {
+    if let Some(reason) = secret::weakness(password) {
+        eprintln!(
+            "coffer: warning: weak password - {reason}. Whoever gets hold of the container \
+file can try passwords offline, as fast as their hardware allows; a passphrase of five or \
+more random words holds up against that. Continuing anyway."
+        );
+    }
+}
+
+/// The keyfile for a command given "a container or an alias": the flag if
+/// there is one, else what the registry stores for that alias.
+fn resolve_keyfile(arg: &str, keyfile: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if keyfile.is_some() || looks_like_path(arg) {
+        return Ok(keyfile);
+    }
+    Ok(Config::load()?.get(arg)?.and_then(|vault| vault.keyfile))
+}
+
 #[cfg(unix)]
 fn warn_if_world_readable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -360,16 +550,77 @@ fn warn_if_world_readable(path: &Path) {
     }
 }
 
-fn cmd_create(file: &Path, max_size: Option<String>, password_file: Option<&Path>, password_command: Option<&str>) -> Result<()> {
+fn cmd_create(
+    file: &Path,
+    max_size: Option<String>,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+    kdf: db::Kdf,
+) -> Result<()> {
     let max_size = max_size.map(|s| parse_size(&s)).transpose()?.unwrap_or(0);
+    // create_container refuses this too, but by then a keyfile may have
+    // been generated for a container that was never made.
+    if file.exists() {
+        bail!("{} already exists", file.display());
+    }
+    if let Some(path) = keyfile {
+        refuse_container_as_keyfile(path, file)?;
+    }
+    // An existing keyfile is read before the prompt, so a bad one fails
+    // early; a new one is generated only after it (load_or_generate_keyfile).
+    let existing_keyfile = keyfile.filter(|k| k.exists()).map(load_keyfile).transpose()?;
     let password = read_password_source(password_file, password_command, true)?;
-    db::create_container(file, &password, max_size)?;
+    warn_if_weak(&password);
+    let keyfile_hash = match (existing_keyfile, keyfile) {
+        (Some(hash), _) => Some(hash),
+        (None, Some(path)) => Some(load_or_generate_keyfile(path)?),
+        (None, None) => None,
+    };
+    let secret = with_keyfile(password.clone(), keyfile_hash.as_ref());
+    let key = db::Key::for_new_container(&secret, kdf)?;
+    db::create_container(file, &key, max_size)?;
+    // Opened once more the way every later command will open it - from the
+    // password and the keyfile as it is on disk now, by way of the salt the
+    // new file really starts with. A container that cannot be opened again
+    // must not be left looking finished, to be filled with data and found
+    // out later.
+    let reopened = secret_from_disk(&password, keyfile)
+        .and_then(|secret| db::unlock(file, None, &secret))
+        .and_then(|candidates| db::open_container(file, &candidates, true).map(|(_, key)| key.kdf));
+    if !matches!(reopened, Ok(found) if found == kdf) {
+        remove_with_side_files(file);
+        match reopened {
+            Ok(found) => bail!("the new container reports {} instead of {}; removed it again", found.describe(), kdf.describe()),
+            Err(e) => return Err(e.context("the new container could not be opened again; removed it")),
+        }
+    }
     if max_size > 0 {
         println!("coffer: created {} (grows automatically up to {} bytes)", file.display(), max_size);
     } else {
         println!("coffer: created {} (grows automatically, no ceiling)", file.display());
     }
+    println!("coffer: key derivation: {}", kdf.describe());
+    if let Some(path) = keyfile {
+        println!("coffer: it opens only together with the keyfile {} (--keyfile)", path.display());
+    }
     Ok(())
+}
+
+/// A container file and what SQLite may have left beside it.
+fn side_files(file: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| {
+        let mut name = file.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
+fn remove_with_side_files(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    for side in side_files(file) {
+        let _ = std::fs::remove_file(side);
+    }
 }
 
 /// Everything `mount` needs besides the two paths: the CLI flags, with a
@@ -381,6 +632,7 @@ struct MountOpts {
     compact_on_idle: Option<String>,
     password_file: Option<PathBuf>,
     password_command: Option<String>,
+    keyfile: Option<PathBuf>,
     read_only: bool,
     log: Option<PathBuf>,
     enforce_permissions: bool,
@@ -398,6 +650,7 @@ impl MountOpts {
             self.password_file = vault.password_file.clone();
             self.password_command = vault.password_command.clone();
         }
+        self.keyfile = self.keyfile.or_else(|| vault.keyfile.clone());
         self.log = self.log.or_else(|| vault.log_file.clone());
         // A stored read_only or enforce_permissions can only add
         // restriction; there is no flag to override either back off, which
@@ -504,7 +757,7 @@ fn cmd_mount(file: &Path, mountpoint: &Path, opts: MountOpts) -> Result<()> {
     // prompt, and critically before `open_db` below keys a connection that
     // could otherwise end up stale if a concurrent `passwd` rekeys the
     // container in the gap between us opening it and us locking it.
-    let _lock = db::lock_exclusive(&abs_file)?;
+    let lock = db::lock_exclusive(&abs_file)?;
 
     // Checked before the password prompt: "mountpoint is not empty" is
     // worth knowing before typing a passphrase, not after.
@@ -520,13 +773,18 @@ fn cmd_mount(file: &Path, mountpoint: &Path, opts: MountOpts) -> Result<()> {
         eprintln!("coffer: note: --locking exclusive does not apply to read-only mounts, using normal locking");
     }
     let exclusive = !opts.read_only && locking.exclusive_for(&abs_file);
-    let password = read_password_source(opts.password_file.as_deref(), opts.password_command.as_deref(), false)?;
+    let secret =
+        read_secret(opts.password_file.as_deref(), opts.password_command.as_deref(), opts.keyfile.as_deref(), false)?;
+    // Derived once, here: the daemon's own connection further down is
+    // keyed with the same key instead of running Argon2id a second time.
+    let candidates = db::unlock(&abs_file, Some(&lock), &secret)?;
+    drop(secret);
     // Opened normally even when the mount is to be exclusive: fcntl() locks
     // belong to a process and don't survive the daemonizing fork below, so
     // any connection opened here would go on believing it holds locks that
     // left with the parent. This one checks the container before mounting;
     // a daemon opens the one it serves from itself, further down.
-    let con = db::open_db(file, &password, opts.read_only)?;
+    let (con, key) = db::open_container(file, &candidates, opts.read_only)?;
     // A read-only open cannot upgrade the container, and the filesystem
     // needs the version-2 tables. `info`, `check` and `backup` still work
     // on a version-1 container, so this only blocks the mount.
@@ -651,19 +909,19 @@ to upgrade it, or run `coffer compact` on it first",
         let mut con = connection_handle.lock().unwrap();
         drop(std::mem::replace(&mut *con, rusqlite::Connection::open_in_memory()?));
         *con = if exclusive {
-            match db::open_db_for_mount(&abs_file, &password, false, true) {
+            match db::open_db_for_mount(&abs_file, key, false, true) {
                 Ok(ex) => ex,
                 Err(e) => {
                     log_line(&format!("exclusive locking failed ({e:#}), continuing with normal locking"));
                     ipc_server = None;
-                    db::open_db(&abs_file, &password, false)?
+                    db::open_db(&abs_file, key, false)?
                 }
             }
         } else {
-            db::open_db(&abs_file, &password, opts.read_only)?
+            db::open_db(&abs_file, key, opts.read_only)?
         };
     }
-    drop(password);
+    drop(candidates);
     let _socket = ipc_server.map(|server| server.spawn(connection_handle.clone()));
     if let Some(threshold) = compact_on_idle {
         spawn_compact_on_idle_watcher(connection_handle, last_activity, abs_file.clone(), threshold);
@@ -1326,6 +1584,12 @@ fn cmd_add(cfg: &mut Config, mut vault: Vault) -> Result<()> {
     if let Some(pw) = &vault.password_file {
         vault.password_file = Some(std::path::absolute(pw)?);
     }
+    if let Some(key) = &vault.keyfile {
+        if !key.is_file() {
+            bail!("keyfile {}: no such file", key.display());
+        }
+        vault.keyfile = Some(std::path::absolute(key)?);
+    }
     if let Some(log) = &vault.log_file {
         vault.log_file = Some(std::path::absolute(log)?);
     }
@@ -1380,9 +1644,15 @@ fn cmd_list(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn cmd_check(file: &Path, password_file: Option<&Path>, password_command: Option<&str>) -> Result<()> {
-    let password = read_password_source(password_file, password_command, false)?;
-    let con = db::open_db(file, &password, true)?;
+fn cmd_check(
+    file: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+) -> Result<()> {
+    let secret = read_secret(password_file, password_command, keyfile, false)?;
+    let candidates = db::unlock(file, None, &secret)?;
+    let (con, _) = db::open_container(file, &candidates, true)?;
 
     // SQLCipher's own "PRAGMA cipher_integrity_check" has a confirmed upstream bug
     // (32-bit offset overflow in sqlcipher_codec_ctx_integrity_check, src/crypto.c -
@@ -1481,48 +1751,43 @@ fn cmd_check(file: &Path, password_file: Option<&Path>, password_command: Option
     Ok(())
 }
 
-fn cmd_backup(file: &Path, dest: &Path, password_file: Option<&Path>, password_command: Option<&str>) -> Result<()> {
-    let password = read_password_source(password_file, password_command, false)?;
+fn cmd_backup(
+    file: &Path,
+    dest: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+) -> Result<()> {
+    let secret = read_secret(password_file, password_command, keyfile, false)?;
     let mut bar = progress::Bar::new();
     // A mount with exclusive locking (see db::open_db_for_mount) lets no
     // other connection in, so it makes the copy itself.
     let abs_file = file.canonicalize().with_context(|| file.display().to_string())?;
     let abs_dest = std::path::absolute(dest)?;
-    if let Some(result) = ipc::request_backup(&abs_file, &abs_dest, &password, &mut |done, total| bar.update(done, total)) {
+    let candidates = db::unlock(&abs_file, None, &secret)?;
+    // The daemon checks the key it is sent, so the candidates are offered
+    // one after the other - this process cannot open the container to
+    // find out which one fits.
+    let mut through_mount = None;
+    for key in candidates.iter() {
+        match ipc::request_backup(&abs_file, &abs_dest, key, &mut |done, total| bar.update(done, total)) {
+            None => break,
+            Some(Err(e)) if e.to_string() == "wrong password" => through_mount = Some(Err(e)),
+            Some(result) => {
+                through_mount = Some(result);
+                break;
+            }
+        }
+    }
+    if let Some(result) = through_mount {
         result.context("backup through the running mount")?;
         bar.finish();
         println!("coffer: consistent backup written to {} (by the running mount)", dest.display());
         return Ok(());
     }
-    let con = db::open_db(file, &password, true)?;
-    let mut dest_con = rusqlite::Connection::open(dest)?;
-    dest_con.execute_batch(&db::pragma_key_sql("key", &password))?;
-    // The copy runs in steps so there is progress to show, inside one read
-    // transaction so it stays a single snapshot: a step that had to start
-    // its own would see what a mount with normal locking wrote in between,
-    // and SQLite would start the copy over from the first page.
-    con.execute_batch("BEGIN")?;
-    let page_size = db::page_size(&con)?;
-    con.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
-    {
-        use rusqlite::backup::StepResult;
-        let backup = rusqlite::backup::Backup::new(&con, &mut dest_con)?;
-        loop {
-            let step = backup.step(ipc::PAGES_PER_STEP)?;
-            let p = backup.progress();
-            let total = p.pagecount.max(0) as u64;
-            let done = total - (p.remaining.max(0) as u64).min(total);
-            bar.update(done * page_size, total * page_size);
-            match step {
-                StepResult::Done => break,
-                StepResult::More => {}
-                // Busy/Locked: retry shortly, as run_to_completion would.
-                _ => std::thread::sleep(std::time::Duration::from_millis(20)),
-            }
-        }
-    }
+    let (con, key) = db::open_container(file, &candidates, true)?;
+    copy_database(&con, dest, key, &mut bar)?;
     bar.finish();
-    drop(dest_con);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1532,25 +1797,131 @@ fn cmd_backup(file: &Path, dest: &Path, password_file: Option<&Path>, password_c
     Ok(())
 }
 
-fn cmd_passwd(file: &Path, password_file: Option<&Path>, password_command: Option<&str>, new_password_file: Option<&Path>) -> Result<()> {
-    let _lock = db::lock_exclusive(file)?;
+/// Copies everything `src` holds into a new database file at `dest`,
+/// keyed with `key`, through SQLite's online backup. For an Argon2id key
+/// the literal carries the salt, so the copy starts with the salt its key
+/// was derived from.
+///
+/// The copy runs in steps so there is progress to show, inside one read
+/// transaction so it stays a single snapshot: a step that had to start
+/// its own would see what a mount with normal locking wrote in between,
+/// and SQLite would start the copy over from the first page.
+fn copy_database(src: &rusqlite::Connection, dest: &Path, key: &str, bar: &mut progress::Bar) -> Result<()> {
+    use rusqlite::backup::StepResult;
+    let mut dest_con = rusqlite::Connection::open(dest)?;
+    dest_con.execute_batch(&db::pragma_key_sql("key", key))?;
+    src.execute_batch("BEGIN")?;
+    let page_size = db::page_size(src)?;
+    src.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    let backup = rusqlite::backup::Backup::new(src, &mut dest_con)?;
+    loop {
+        let step = backup.step(ipc::PAGES_PER_STEP)?;
+        let p = backup.progress();
+        let total = p.pagecount.max(0) as u64;
+        let done = total - (p.remaining.max(0) as u64).min(total);
+        bar.update(done * page_size, total * page_size);
+        match step {
+            StepResult::Done => break,
+            StepResult::More => {}
+            // Busy/Locked: retry shortly, as run_to_completion would.
+            _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    drop(backup);
+    src.execute_batch("COMMIT")?;
+    Ok(())
+}
+
+/// What `passwd` is to do about the keyfile.
+enum KeyfileChange<'a> {
+    /// Whatever the container needs now, it keeps needing.
+    Keep,
+    /// From now on this one (generated if it does not exist).
+    Set(&'a Path),
+    /// From now on none: the password alone opens the container.
+    Remove,
+}
+
+fn cmd_passwd(
+    file: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    new_password_file: Option<&Path>,
+    keyfile: Option<&Path>,
+    change: KeyfileChange,
+) -> Result<()> {
+    if let KeyfileChange::Set(path) = change {
+        refuse_container_as_keyfile(path, file)?;
+    }
+    let lock = db::lock_exclusive(file)?;
+    let old_keyfile = keyfile.map(load_keyfile).transpose()?;
     if password_file.is_none() {
         println!("Current password:");
     }
-    let old = read_password_source(password_file, password_command, false)?;
-    let con = db::open_db(file, &old, false)?;
+    let old = with_keyfile(read_password_source(password_file, password_command, false)?, old_keyfile.as_ref());
+    let candidates = db::unlock(file, Some(&lock), &old)?;
+    let (con, key) = db::open_container(file, &candidates, false)?;
     if new_password_file.is_none() {
         println!("New password:");
     }
     let new = read_password_source(new_password_file, None, true)?;
-    con.execute_batch(&db::pragma_key_sql("rekey", &new))?;
+    warn_if_weak(&new);
+    let (new_keyfile, new_keyfile_path) = match change {
+        KeyfileChange::Keep => (old_keyfile, keyfile),
+        KeyfileChange::Set(path) => (Some(load_or_generate_keyfile(path)?), Some(path)),
+        KeyfileChange::Remove => (None, None),
+    };
+    let new_password = new;
+    let new = with_keyfile(new_password.clone(), new_keyfile.as_ref());
+    // Same derivation as before, with the same salt and parameters: a
+    // rekey re-encrypts every page but leaves the salt where it is.
+    let new_literal = db::rekey_literal(file, Some(&lock), key, &new)?;
+    con.execute_batch(&db::pragma_key_sql("rekey", &new_literal))?;
+    // Believed only once the container opens the way it will from now on:
+    // from the new password and the keyfile as it is on disk, through the
+    // salt. If it does not, the old key goes back in while this connection
+    // can still do that.
+    let verified = secret_from_disk(&new_password, new_keyfile_path)
+        .and_then(|secret| db::unlock(file, Some(&lock), &secret))
+        .and_then(|check| db::open_container(file, &check, true).map(|(_, found)| found.kdf));
+    if !matches!(verified, Ok(found) if found == key.kdf) {
+        let restored = con.execute_batch(&db::pragma_key_sql("rekey", &key.rekey_form()));
+        let why = match verified {
+            Ok(found) => format!("it opened as {}", found.describe()),
+            Err(e) => format!("{e:#}"),
+        };
+        match restored {
+            Ok(()) => bail!("the container did not open with the new password ({why}); the old password is back in effect"),
+            Err(e) => bail!(
+                "the container did not open with the new password ({why}), and putting the old one back failed \
+too ({e}) - try both passwords, and restore from a backup if neither opens it"
+            ),
+        }
+    }
     println!("coffer: password changed.");
+    if key.kdf == db::Kdf::Pbkdf2 {
+        println!("coffer: note: this container still derives its key with PBKDF2 - `coffer upgrade` moves it to Argon2id");
+    }
+    let registry_note = "if the container is registered, adjust `keyfile` in the registry to match (coffer add)";
+    match change {
+        KeyfileChange::Keep => {}
+        KeyfileChange::Set(path) => {
+            println!("coffer: it now opens only together with the keyfile {} - {registry_note}", path.display())
+        }
+        KeyfileChange::Remove => println!("coffer: it no longer needs a keyfile - {registry_note}"),
+    }
     Ok(())
 }
 
-fn cmd_info(file: &Path, password_file: Option<&Path>, password_command: Option<&str>) -> Result<()> {
-    let password = read_password_source(password_file, password_command, false)?;
-    let con = db::open_db(file, &password, true)?;
+fn cmd_info(
+    file: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+) -> Result<()> {
+    let secret = read_secret(password_file, password_command, keyfile, false)?;
+    let candidates = db::unlock(file, None, &secret)?;
+    let (con, key) = db::open_container(file, &candidates, true)?;
     let files: i64 = con.query_row("SELECT COUNT(*) FROM inodes WHERE kind=1", [], |r| r.get(0))?;
     let dirs: i64 = con.query_row("SELECT COUNT(*) FROM inodes WHERE kind=0", [], |r| r.get(0))?;
     let links: i64 = con.query_row("SELECT COUNT(*) FROM inodes WHERE kind=2", [], |r| r.get(0))?;
@@ -1560,6 +1931,10 @@ fn cmd_info(file: &Path, password_file: Option<&Path>, password_command: Option<
     let disk_size = std::fs::metadata(file)?.len();
 
     println!("File:              {}", file.display());
+    println!("Key derivation:    {}", key.kdf.describe());
+    if key.kdf == db::Kdf::Pbkdf2 {
+        println!("                   (`coffer upgrade` moves it to Argon2id, which resists guessing far better)");
+    }
     println!("On-disk size:      {disk_size} bytes");
     println!("Logical data used: {used} bytes");
     if max_size > 0 {
@@ -1573,12 +1948,18 @@ fn cmd_info(file: &Path, password_file: Option<&Path>, password_command: Option<
     Ok(())
 }
 
-fn cmd_compact(file: &Path, password_file: Option<&Path>, password_command: Option<&str>) -> Result<()> {
-    let _lock = db::lock_exclusive(file)?;
+fn cmd_compact(
+    file: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+) -> Result<()> {
+    let lock = db::lock_exclusive(file)?;
     db::set_temp_dir_beside(&std::path::absolute(file)?);
-    let password = read_password_source(password_file, password_command, false)?;
+    let secret = read_secret(password_file, password_command, keyfile, false)?;
     let before = std::fs::metadata(file)?.len();
-    let con = db::open_db(file, &password, false)?;
+    let candidates = db::unlock(file, Some(&lock), &secret)?;
+    let (con, _) = db::open_container(file, &candidates, false)?;
     println!(
         "coffer: compacting {} (VACUUM may need up to ~2x the current size in free disk space temporarily)...",
         file.display()
@@ -1590,6 +1971,348 @@ fn cmd_compact(file: &Path, password_file: Option<&Path>, password_command: Opti
         "coffer: {before} -> {after} bytes ({} bytes reclaimed)",
         before.saturating_sub(after)
     );
+    Ok(())
+}
+
+/// What must be the same in a container and its re-keyed copy, beyond
+/// both passing their integrity checks: how many inodes and data blocks
+/// there are and how many bytes they hold. Only tables every container
+/// format has, so a format 1 source compares against its migrated copy.
+fn fingerprint(con: &rusqlite::Connection) -> Result<[i64; 4]> {
+    let inodes = con.query_row("SELECT count(*), COALESCE(sum(size), 0) FROM inodes", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let data =
+        con.query_row("SELECT count(*), COALESCE(sum(length(content)), 0) FROM data", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let ((inode_count, inode_bytes), (block_count, block_bytes)): ((i64, i64), (i64, i64)) = (inodes, data);
+    Ok([inode_count, inode_bytes, block_count, block_bytes])
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Free bytes an unprivileged process may still use in `dir`.
+fn free_space(dir: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).context("path contains a NUL byte")?;
+    // SAFETY: `c_path` is a valid C string and `stat` is written by statvfs
+    // before it is read.
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("statvfs {}", dir.display()));
+        }
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+}
+
+/// Removes an unfinished `upgrade` copy unless told that it went into place.
+struct UpgradeCopy {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for UpgradeCopy {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_with_side_files(&self.path);
+        }
+    }
+}
+
+// Moves a container to Argon2id key derivation. A container's salt cannot
+// be changed in place, and the salt is where format 3 keeps its
+// parameters - so this writes a second container and swaps the two. That
+// is also the only way to do it that cannot lose anything:
+//
+//   1. the source is only ever read (the one exception: a write-ahead log
+//      left by an unclean shutdown is folded into it first - its own
+//      committed content, nothing else);
+//   2. the copy is made beside it, through SQLite's online backup;
+//   3. the copy is closed and opened again from the passphrase, the way
+//      every later command will open it, then checked page by page
+//      (integrity_check reads and HMAC-verifies every one) and compared
+//      with the source;
+//   4. only then does it take the container's name, in a single rename(2)
+//      - there is no moment at which that name does not lead to a complete
+//      container, whenever the machine loses power;
+//   5. the container as it was stays beside it under another name, for
+//      the user to delete.
+//
+// Anything going wrong before step 4 removes the copy and leaves the
+// container exactly as it was.
+fn cmd_upgrade(
+    file: &Path,
+    password_file: Option<&Path>,
+    password_command: Option<&str>,
+    keyfile: Option<&Path>,
+    memory: Option<&str>,
+) -> Result<()> {
+    let target = match memory {
+        Some(m) => kdf::Argon2Params::with_memory(parse_size(m).context("--kdf-memory")?)?,
+        None => kdf::Argon2Params::default(),
+    };
+    let kept_beside = |path: &Path| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".before-upgrade");
+        PathBuf::from(name)
+    };
+    // An earlier run that died inside its last step on a filesystem
+    // without hard links (see the swap below): the container was moved
+    // aside and nothing took its name. Put it back before anything else.
+    // Looked for where the name leads: given a symlink, the missing file
+    // is the link's target, and the link itself is still there.
+    let mut missing = file.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&missing) {
+            Ok(target) => missing = missing.parent().unwrap_or(Path::new(".")).join(target),
+            Err(_) => break,
+        }
+    }
+    if std::fs::symlink_metadata(&missing).is_err() && kept_beside(&missing).is_file() {
+        std::fs::rename(kept_beside(&missing), &missing)
+            .with_context(|| format!("restoring {} from {}", missing.display(), kept_beside(&missing).display()))?;
+        println!(
+            "coffer: restored {} from {} (left by an interrupted upgrade)",
+            missing.display(),
+            kept_beside(&missing).display()
+        );
+    }
+    // The real file, with every symlink resolved: renaming onto a symlink
+    // would replace the link instead of the container it points at.
+    let container = file.canonicalize().with_context(|| file.display().to_string())?;
+    let dir = container.parent().context("the container has no parent directory")?.to_path_buf();
+    let with_suffix = |suffix: &str| {
+        let mut name = container.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let kept = kept_beside(&container);
+    let copy_path = with_suffix(".upgrading");
+
+    let lock = db::lock_exclusive(&container)?;
+    // The other trace of a run that died inside its last step: the old
+    // content already has its second name, but it is still the container
+    // too - one file under two names. Only the extra name goes.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same_file = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if same_file(&container, &kept) {
+            std::fs::remove_file(&kept).with_context(|| format!("removing {}", kept.display()))?;
+        }
+    }
+    let secret = read_secret(password_file, password_command, keyfile, false)?;
+    let candidates = db::unlock(&container, Some(&lock), &secret)?;
+
+    let [wal, shm, _] = side_files(&container);
+    let (mut source, key) = db::open_container(&container, &candidates, true)?;
+    if file_len(&wal) > 0 {
+        // Left by an unclean shutdown. Its content belongs to the
+        // container, and a log lying beside the name the new file is about
+        // to take would be replayed into it.
+        drop(source);
+        db::fold_in_wal(&container, key)?;
+        if file_len(&wal) > 0 {
+            bail!("{} still has a write-ahead log that could not be folded in; mount and unmount it once, then retry", container.display());
+        }
+        source = db::open_db(&container, key, true)?;
+    }
+    if key.kdf == db::Kdf::Argon2id(target) {
+        println!("coffer: {} already uses {} - nothing to do", container.display(), key.kdf.describe());
+        return Ok(());
+    }
+    if kept.exists() {
+        bail!(
+            "{} exists - that is the container as it was before an earlier upgrade. Delete it (or move it away) \
+once you no longer need it, then retry",
+            kept.display()
+        );
+    }
+    // No container of that name, so anything of SQLite's still lying
+    // beside the name is an orphan - and a log there would be replayed
+    // into the container that is about to be kept under it.
+    for orphan in side_files(&kept) {
+        match std::fs::remove_file(&orphan) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", orphan.display())),
+        }
+    }
+    let size = file_len(&container);
+    let needed = size + size / 20 + (16 << 20);
+    let free = free_space(&dir)?;
+    if free < needed {
+        bail!(
+            "not enough free space in {}: the upgrade writes a second copy of the container ({size} bytes) and \
+keeps the original; {free} bytes are free, {needed} are needed",
+            dir.display()
+        );
+    }
+
+    println!(
+        "coffer: upgrading {} from {} to {}",
+        container.display(),
+        key.kdf.describe(),
+        db::Kdf::Argon2id(target).describe()
+    );
+    let expected = fingerprint(&source)?;
+    // The lock keeps every writer out. Should one get in all the same (a
+    // lock lost on a flaky network filesystem), what it wrote would exist
+    // only in the old file - so the old file has to look exactly like this
+    // again right before the swap.
+    let stamp = |path: &Path| std::fs::metadata(path).map(|m| (m.len(), m.modified().ok()));
+    let source_stamp = stamp(&container)?;
+    let new_key = db::Key::for_new_container(&secret, db::Kdf::Argon2id(target))?;
+
+    // An earlier attempt that was interrupted: the container was not
+    // touched, so what it left is safe to throw away.
+    remove_with_side_files(&copy_path);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy_path)
+            .with_context(|| format!("creating {}", copy_path.display()))?;
+    }
+    let mut copy = UpgradeCopy { path: copy_path.clone(), keep: false };
+
+    let mut bar = progress::Bar::new();
+    copy_database(&source, &copy_path, &new_key, &mut bar)?;
+    bar.finish();
+    drop(source);
+
+    // Opened writable once, as a mount would: brings a format 1 copy to the
+    // current tables and leaves nothing in the write-ahead log.
+    {
+        let con = db::open_db(&copy_path, &new_key, false)?;
+        con.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+
+    println!("coffer: verifying the new container (reads every page)...");
+    {
+        let check = db::unlock(&copy_path, None, &secret)?;
+        let (con, found) = db::open_container(&copy_path, &check, true)?;
+        if found.kdf != db::Kdf::Argon2id(target) {
+            bail!("the copy opened as {} - nothing was changed", found.kdf.describe());
+        }
+        let report: Vec<String> = con
+            .prepare("PRAGMA integrity_check")
+            .and_then(|mut stmt| stmt.query_map([], |r| r.get::<_, String>(0))?.collect())
+            .context("checking the copy")?;
+        if report != ["ok"] {
+            bail!("the copy failed its integrity check ({}) - nothing was changed", report.join("; "));
+        }
+        let (dangling, unreachable) = db::find_inconsistencies(&con)?;
+        if dangling != 0 || unreachable != 0 {
+            bail!("the copy is inconsistent ({dangling} dangling names, {unreachable} unreachable files) - nothing was changed");
+        }
+        let got = fingerprint(&con)?;
+        if got != expected {
+            bail!("the copy does not hold what the container holds ({got:?} instead of {expected:?}) - nothing was changed");
+        }
+    }
+
+    // Nothing of SQLite's may be left beside either file: a log next to
+    // the copy would be lost in the rename, one next to the container
+    // would be applied to the file that takes its place.
+    let [copy_wal, copy_shm, copy_journal] = side_files(&copy_path);
+    if file_len(&copy_wal) > 0 || file_len(&copy_journal) > 0 {
+        bail!("the copy was not closed cleanly - nothing was changed");
+    }
+    for leftover in [&copy_wal, &copy_shm, &copy_journal] {
+        let _ = std::fs::remove_file(leftover);
+    }
+    {
+        // Same mode and same owner as the container: run through sudo, the
+        // copy would otherwise belong to root and lock its user out.
+        use std::os::unix::fs::MetadataExt;
+        let original = std::fs::metadata(&container)?;
+        let made = std::fs::metadata(&copy_path)?;
+        if (made.uid(), made.gid()) != (original.uid(), original.gid()) {
+            std::os::unix::fs::chown(&copy_path, Some(original.uid()), Some(original.gid()))
+                .context("giving the copy the container's owner - nothing was changed")?;
+        }
+        std::fs::set_permissions(&copy_path, original.permissions())?;
+    }
+    std::fs::File::open(&copy_path).and_then(|f| f.sync_all()).context("flushing the copy to disk")?;
+
+    // The lock is taken afresh for the swap. Locally that changes nothing.
+    // On a network filesystem the lock taken at the start may be gone by
+    // now - there it is an fcntl() lock underneath, and those end when the
+    // process closes any descriptor of the file, as the connections above
+    // did. From here to the rename no descriptor of the container is
+    // closed again. If someone else holds the container by now, this fails
+    // and nothing is changed.
+    drop(lock);
+    let _lock = db::lock_exclusive(&container).context("the container was taken by another coffer process during the upgrade - nothing was changed")?;
+    if file_len(&wal) > 0 || stamp(&container)? != source_stamp {
+        bail!("{} was written to while it was being upgraded - nothing was changed", container.display());
+    }
+    // And the new file is locked before it gets the name, so that nothing
+    // else has it while it is checked in place below.
+    let _new_lock = db::lock_exclusive(&copy_path)?;
+
+    // The container keeps its content under a second name first, so the
+    // rename below replaces a name, not the data. Only where the
+    // filesystem has no hard links (FAT on a USB stick) is the old file
+    // moved aside instead - there the container's name is missing for an
+    // instant; a failure in between moves it straight back, and a crash in
+    // between is put right by the next run (see the top of this function).
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+    let linked = match std::fs::hard_link(&container, &kept) {
+        Ok(()) => true,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK)) => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("keeping the container as {} failed - nothing was changed", kept.display()))
+        }
+    };
+    if !linked {
+        if std::fs::symlink_metadata(&kept).is_ok() {
+            bail!("{} appeared during the upgrade - nothing was changed", kept.display());
+        }
+        std::fs::rename(&container, &kept).with_context(|| format!("moving the container aside to {}", kept.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&copy_path, &container) {
+        let undo = if linked { std::fs::remove_file(&kept) } else { std::fs::rename(&kept, &container) };
+        return match undo {
+            Ok(()) => Err(e).context("putting the new container in place failed - nothing was changed"),
+            Err(undo) => Err(e).context(format!(
+                "putting the new container in place failed, and so did undoing it ({undo}): your container is {}",
+                kept.display()
+            )),
+        };
+    }
+    copy.keep = true;
+    let _ = std::fs::File::open(&dir).and_then(|d| d.sync_all());
+
+    // The new file under the container's own name, once more from the
+    // passphrase. Informational only: this exact file passed every check
+    // above, and from the rename on it may already be in use by someone
+    // else - nothing is undone or deleted here, whatever this says.
+    let final_check = db::unlock(&container, None, &secret)
+        .and_then(|check| db::open_container(&container, &check, true).map(|(_, found)| found.kdf));
+    match final_check {
+        Ok(found) if found == db::Kdf::Argon2id(target) => {}
+        Ok(found) => eprintln!("coffer: warning: in place, the upgraded container reports {}", found.describe()),
+        Err(e) => eprintln!(
+            "coffer: warning: the upgraded container was verified before it was put in place, but opening it \
+there once more failed ({e:#}). The container as it was is {}.",
+            kept.display()
+        ),
+    }
+
+    println!("coffer: done - {} now derives its key with {}", container.display(), db::Kdf::Argon2id(target).describe());
+    println!(
+        "coffer: the container as it was is kept as {} ({size} bytes). It still opens with the same \
+password; delete it once you are satisfied with the new one.",
+        kept.display()
+    );
+    println!("coffer: coffer 0.2.2 and older cannot open the upgraded container; earlier backups keep their old key derivation");
     Ok(())
 }
 
@@ -1623,10 +2346,11 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Create { file, max_size, password_file, password_command, save, mountpoint, enforce_permissions } => {
+        Cmd::Create { file, max_size, password_file, password_command, keyfile, kdf, kdf_memory, save, mountpoint, enforce_permissions } => {
             // Alias and config are checked up front: a bad alias or an
             // unreadable config shouldn't surface only after the container
             // has already been created.
+            let kdf = kdf_from_flags(kdf, kdf_memory.as_deref())?;
             let mut cfg = match &save {
                 Some(alias) => {
                     config::validate_alias(alias)?;
@@ -1634,7 +2358,7 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
-            cmd_create(&file, max_size, password_file.as_deref(), password_command.as_deref())?;
+            cmd_create(&file, max_size, password_file.as_deref(), password_command.as_deref(), keyfile.as_deref(), kdf)?;
             if let (Some(alias), Some(cfg)) = (save, cfg.as_mut()) {
                 let mountpoint = mountpoint.expect("clap: --save requires --mountpoint");
                 cmd_add(cfg, Vault {
@@ -1645,6 +2369,7 @@ fn main() -> Result<()> {
                     compact_on_idle: None,
                     password_file: None,
                     password_command: None,
+                    keyfile,
                     log_file: None,
                     read_only: false,
                     enforce_permissions,
@@ -1653,8 +2378,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Mount { target, mountpoint, save, foreground, idle_timeout, compact_on_idle, password_file, password_command, read_only, log, enforce_permissions, locking } => {
-            let opts = MountOpts { foreground, idle_timeout, compact_on_idle, password_file, password_command, read_only, log, enforce_permissions, locking };
+        Cmd::Mount { target, mountpoint, save, foreground, idle_timeout, compact_on_idle, password_file, password_command, keyfile, read_only, log, enforce_permissions, locking } => {
+            let opts = MountOpts { foreground, idle_timeout, compact_on_idle, password_file, password_command, keyfile, read_only, log, enforce_permissions, locking };
             let (file, mountpoint, opts) = plan_mount(target.as_deref(), mountpoint, opts)?;
             if let Some(alias) = save {
                 let vault = Vault {
@@ -1665,6 +2390,7 @@ fn main() -> Result<()> {
                     compact_on_idle: opts.compact_on_idle.clone(),
                     password_file: opts.password_file.clone(),
                     password_command: opts.password_command.clone(),
+                    keyfile: opts.keyfile.clone(),
                     log_file: opts.log.clone(),
                     read_only: opts.read_only,
                     enforce_permissions: opts.enforce_permissions,
@@ -1675,29 +2401,59 @@ fn main() -> Result<()> {
             cmd_mount(&file, &mountpoint, opts)
         }
         Cmd::Umount { target } => cmd_umount(target.as_deref()),
-        Cmd::Add { alias, file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, log_file, read_only, enforce_permissions, locking } => {
-            let vault = Vault { alias, file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, log_file, read_only, enforce_permissions, locking };
+        Cmd::Add { alias, file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, keyfile, log_file, read_only, enforce_permissions, locking } => {
+            let vault = Vault { alias, file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, keyfile, log_file, read_only, enforce_permissions, locking };
             cmd_add(&mut Config::load()?, vault)
         }
         Cmd::Remove { alias } => cmd_remove(&mut Config::load()?, &alias),
         Cmd::List => cmd_list(&Config::load()?),
-        Cmd::Check { file, password_file, password_command } => {
-            cmd_check(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref())
+        Cmd::Check { file, password_file, password_command, keyfile } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            cmd_check(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref(), keyfile.as_deref())
         }
-        Cmd::Backup { file, dest, password_file, password_command } => {
-            cmd_backup(&resolve_container(&file)?, &dest, password_file.as_deref(), password_command.as_deref())
+        Cmd::Backup { file, dest, password_file, password_command, keyfile } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            cmd_backup(
+                &resolve_container(&file)?,
+                &dest,
+                password_file.as_deref(),
+                password_command.as_deref(),
+                keyfile.as_deref(),
+            )
         }
-        Cmd::Passwd { file, password_file, password_command, new_password_file } => cmd_passwd(
-            &resolve_container(&file)?,
-            password_file.as_deref(),
-            password_command.as_deref(),
-            new_password_file.as_deref(),
-        ),
-        Cmd::Info { file, password_file, password_command } => {
-            cmd_info(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref())
+        Cmd::Passwd { file, password_file, password_command, new_password_file, keyfile, new_keyfile, remove_keyfile } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            let change = match (&new_keyfile, remove_keyfile) {
+                (Some(path), _) => KeyfileChange::Set(path),
+                (None, true) => KeyfileChange::Remove,
+                (None, false) => KeyfileChange::Keep,
+            };
+            cmd_passwd(
+                &resolve_container(&file)?,
+                password_file.as_deref(),
+                password_command.as_deref(),
+                new_password_file.as_deref(),
+                keyfile.as_deref(),
+                change,
+            )
         }
-        Cmd::Compact { file, password_file, password_command } => {
-            cmd_compact(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref())
+        Cmd::Info { file, password_file, password_command, keyfile } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            cmd_info(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref(), keyfile.as_deref())
+        }
+        Cmd::Compact { file, password_file, password_command, keyfile } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            cmd_compact(&resolve_container(&file)?, password_file.as_deref(), password_command.as_deref(), keyfile.as_deref())
+        }
+        Cmd::Upgrade { file, password_file, password_command, keyfile, kdf_memory } => {
+            let keyfile = resolve_keyfile(&file, keyfile)?;
+            cmd_upgrade(
+                &resolve_container(&file)?,
+                password_file.as_deref(),
+                password_command.as_deref(),
+                keyfile.as_deref(),
+                kdf_memory.as_deref(),
+            )
         }
         Cmd::Completions { shell } => {
             cmd_completions(shell);

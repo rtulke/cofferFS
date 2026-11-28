@@ -19,7 +19,7 @@ coffer umount ~/vault
 ```
 
 The container is a [SQLCipher](https://www.zetetic.net/sqlcipher/) database
-(AES-256-CBC per page, HMAC-SHA512, PBKDF2 key derivation), mounted through
+(AES-256-CBC per page, HMAC-SHA512, Argon2id key derivation), mounted through
 FUSE. It has no fixed size and no resize step - the file simply grows as
 you write - and it survives a crash or `kill -9` mid-write thanks to
 SQLite's write-ahead log. Linux only; one user mounts a given container at
@@ -221,6 +221,110 @@ systemctl --user enable --now coffer-work
 `--foreground` keeps the mount process attached so systemd can supervise
 it; without it `coffer mount` daemonizes and returns immediately.
 
+### How well the password protects the container
+
+Honestly: as well as the password is good. Whoever gets a copy of the
+container file can try passwords offline, on their own hardware, as fast
+as it goes - there is nothing coffer could count, delay or lock, because
+coffer is not involved in the guessing. What stands between a guess and
+the answer is the key derivation, and that is where coffer makes guessing
+expensive.
+
+New containers derive their key with **Argon2id** (256 MiB of memory,
+3 passes, about a second). Argon2id is memory-hard: every single guess
+needs the full 256 MiB for its whole duration, so an attacker is limited
+by RAM, not just by computing power - a graphics card with 24 GiB fits
+fewer than a hundred guesses at a time, where it would run thousands
+against an older container.
+
+Containers made by coffer 0.2.2 or older use SQLCipher's PBKDF2-HMAC-SHA512
+(256,000 iterations): a quarter of a second per guess on a CPU core, but
+next to no memory, which is what makes it cheap on graphics cards.
+`coffer info` shows which one a container uses; `coffer upgrade` moves it
+to Argon2id (see below).
+
+Rough orders of magnitude, against a determined attacker who has the
+file:
+
+| Password | PBKDF2 container | Argon2id container |
+|---|---|---|
+| a word, a name, a date, anything from a list | minutes to hours | hours to days - still falls |
+| 8 random lowercase letters | months on one card | out of reach for anyone without a data centre |
+| 12 random characters, mixed | far out of reach | far out of reach |
+| 5 or more random words (a passphrase) | far out of reach | far out of reach |
+
+No key derivation rescues a password that is on a list. `create` and
+`passwd` warn about one that is plainly too weak (short, digits only, one
+kind of character). It is only a warning - the choice stays yours - and
+passing it does not make a password good.
+
+`--kdf-memory` sets the memory at `create` (64M, 128M, 256M, 512M, 1G or
+2G). More is better against an attacker, but every machine that opens the
+container needs that much free RAM each time: 256M is fine on a Raspberry
+Pi with 1 GiB, 1G is not.
+
+### Upgrading an older container to Argon2id
+
+```bash
+coffer umount work
+coffer upgrade work          # or: coffer upgrade ~/.coffer/work.coffer
+```
+
+Nothing forces this: older containers keep working exactly as before. The
+upgrade is built so that it cannot cost you the container:
+
+1. Your container is only read. A re-keyed copy is written beside it
+   (`work.coffer.upgrading`) - so you need free space for a second copy.
+2. The copy is closed, opened again with your password the way every
+   later command will open it, read and verified page by page, and
+   compared with the original.
+3. Only then does it take the container's name, in one atomic step. At no
+   moment - power cut included - is there no complete container under
+   that name.
+4. The container as it was stays next to it as
+   `work.coffer.before-upgrade`. It still opens with the same password.
+   Delete it yourself once you are satisfied.
+
+If anything fails before step 3, the copy is removed and nothing has
+changed. An interrupted upgrade is simply run again. The password and any
+keyfile stay the same.
+
+Two things to know: coffer 0.2.2 and older cannot open an upgraded
+container (`coffer create --kdf pbkdf2` still makes one they can), and
+backups you made earlier keep their old key derivation - make a new backup
+afterwards. `coffer upgrade --kdf-memory 1G` also changes the memory of a
+container that already uses Argon2id.
+
+### A keyfile as a second factor
+
+Optional, and decided per container when you create it:
+
+```bash
+coffer create ~/.coffer/work.coffer --keyfile /media/stick/work.key
+coffer mount  ~/.coffer/work.coffer ~/vault --keyfile /media/stick/work.key
+```
+
+A container created with `--keyfile` opens only with the password *and*
+that file. If the file does not exist, `create` generates it (64 random
+bytes, mode `0600`); any existing file works too. Without the keyfile a
+copy of the container is useless no matter how weak the password is, so
+keep the two apart - the container on the laptop, the keyfile on a stick,
+say. A keyfile lying next to the container adds nothing.
+
+- **Keep a copy of the keyfile.** Lose it and the container is gone for
+  good; there is no recovery.
+- Every command that opens the container takes `--keyfile`. For a
+  registered vault, `coffer add ALIAS FILE DIR --keyfile FILE` (or
+  `create --save`) stores the path, and `mount ALIAS`, `check ALIAS` and
+  the rest use it.
+- `coffer passwd FILE --keyfile OLD --new-keyfile NEW` switches to another
+  keyfile, `--new-keyfile` alone adds one to a container that has none,
+  `--remove-keyfile` goes back to the password alone.
+- A backup needs the same keyfile as its original.
+- Containers without a keyfile are unaffected, and nothing in a container
+  says whether it needs one. A container with a keyfile cannot be opened
+  by coffer 0.2.2 or older.
+
 ### Several users on one machine
 
 Each user has their own registry, containers and mounts. A FUSE mount is
@@ -268,17 +372,18 @@ there is something meaningful to reclaim.
 
 | Command | What it does | Notable options |
 |---|---|---|
-| `create FILE` | Create a new container (password prompted twice) | `--max-size 10G`, `--save ALIAS --mountpoint DIR`, `--password-file`, `--password-command` |
-| `mount [FILE\|ALIAS] [DIR]` | Mount as the current user; no argument = registered vault or menu | `--save ALIAS`, `--idle-timeout`, `--compact-on-idle`, `--foreground`, `--password-file`, `--password-command`, `--read-only` (`-r`), `--log FILE` (`-l`), `--enforce-permissions`, `--locking auto\|exclusive\|normal` |
+| `create FILE` | Create a new container (password prompted twice) | `--max-size 10G`, `--save ALIAS --mountpoint DIR`, `--password-file`, `--password-command`, `--keyfile`, `--kdf argon2id\|pbkdf2`, `--kdf-memory 256M` |
+| `mount [FILE\|ALIAS] [DIR]` | Mount as the current user; no argument = registered vault or menu | `--save ALIAS`, `--idle-timeout`, `--compact-on-idle`, `--foreground`, `--password-file`, `--password-command`, `--keyfile`, `--read-only` (`-r`), `--log FILE` (`-l`), `--enforce-permissions`, `--locking auto\|exclusive\|normal` |
 | `umount [DIR\|ALIAS]` | Unmount; no argument = the mounted registered vault or menu | |
-| `add ALIAS FILE DIR` | Register a vault in `~/.coffer/config` | `--idle-timeout`, `--compact-on-idle`, `--password-file`, `--password-command`, `--log-file`, `--read-only`, `--enforce-permissions`, `--locking` |
+| `add ALIAS FILE DIR` | Register a vault in `~/.coffer/config` | `--idle-timeout`, `--compact-on-idle`, `--password-file`, `--password-command`, `--keyfile`, `--log-file`, `--read-only`, `--enforce-permissions`, `--locking` |
 | `remove ALIAS` | Forget an alias (the file stays) | |
 | `list` | Registered vaults and whether each is mounted | |
-| `info FILE\|ALIAS` | Counts and sizes | `--password-file`, `--password-command` |
-| `check FILE\|ALIAS` | Integrity check, read-only | `--password-file`, `--password-command` |
-| `backup FILE\|ALIAS DEST` | Consistent copy via SQLite's online backup, with a progress bar on a terminal | `--password-file`, `--password-command` |
-| `passwd FILE\|ALIAS` | Change the password | `--password-file`, `--password-command`, `--new-password-file` |
-| `compact FILE\|ALIAS` | VACUUM, reclaims freed space | `--password-file`, `--password-command` |
+| `info FILE\|ALIAS` | Counts and sizes | `--password-file`, `--password-command`, `--keyfile` |
+| `check FILE\|ALIAS` | Integrity check, read-only | `--password-file`, `--password-command`, `--keyfile` |
+| `backup FILE\|ALIAS DEST` | Consistent copy via SQLite's online backup, with a progress bar on a terminal | `--password-file`, `--password-command`, `--keyfile` |
+| `upgrade FILE\|ALIAS` | Move a container to Argon2id key derivation; keeps the original beside it | `--kdf-memory`, `--password-file`, `--password-command`, `--keyfile` |
+| `passwd FILE\|ALIAS` | Change the password, or the keyfile | `--password-file`, `--password-command`, `--new-password-file`, `--keyfile`, `--new-keyfile`, `--remove-keyfile` |
+| `compact FILE\|ALIAS` | VACUUM, reclaims freed space | `--password-file`, `--password-command`, `--keyfile` |
 | `completions SHELL` | Print bash/zsh/fish completions (they also complete the registered aliases) | |
 
 Durations take `s`, `m`, `h`, `d` suffixes (`45s`, `30m`, `2h`). Sizes take
@@ -310,7 +415,9 @@ full.
   `coffer backup` first if an older installation still has to open it.
   `info`, `check` and `backup` keep working on a format-1 container and
   leave it alone; a read-only mount is refused, because it cannot do the
-  upgrade.
+  upgrade. Format 3 (since 0.3.0) keeps the tables of format 2 and
+  changes only how the key is derived: Argon2id instead of PBKDF2. That
+  step is never taken on its own - `coffer upgrade` does it, on a copy.
 - **Permission bits.** Stored and reported faithfully, but not checked by
   default: a file with mode `000` still opens. `--enforce-permissions`
   hands the check to the kernel, which makes `chmod` inside the container

@@ -11,6 +11,7 @@
 //! compact_on_idle = 2h        # optional, same format as --compact-on-idle
 //! password_file = ~/.coffer/work.pw   # optional, same as --password-file
 //! password_command = pass show coffer/work   # optional, same as --password-command
+//! keyfile = ~/.coffer/work.key        # optional, same as --keyfile
 //! log_file = ~/.coffer/work.log      # optional, same as --log
 //! read_only = true                    # optional, same as --read-only
 //! enforce_permissions = true           # optional, same as --enforce-permissions
@@ -41,6 +42,7 @@ pub struct Vault {
     pub compact_on_idle: Option<String>,
     pub password_file: Option<PathBuf>,
     pub password_command: Option<String>,
+    pub keyfile: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     pub read_only: bool,
     pub enforce_permissions: bool,
@@ -196,6 +198,7 @@ impl Config {
         let (mut file, mut mountpoint, mut idle_timeout, mut compact_on_idle, mut password_file, mut log_file) =
             (None, None, None, None, None, None);
         let mut password_command = None;
+        let mut keyfile = None;
         let mut read_only = false;
         let mut enforce_permissions = false;
         let mut locking = None;
@@ -217,6 +220,7 @@ impl Config {
                 "compact_on_idle" => compact_on_idle = Some(value.to_string()),
                 "password_file" => password_file = Some(expand_tilde(value)),
                 "password_command" => password_command = Some(value.to_string()),
+                "keyfile" => keyfile = Some(expand_tilde(value)),
                 "log_file" => log_file = Some(expand_tilde(value)),
                 "read_only" => read_only = parse_bool(value).ok_or_else(|| anyhow!(where_(&format!("`read_only` must be true or false, got {value:?}"))))?,
                 "enforce_permissions" => {
@@ -230,7 +234,7 @@ impl Config {
                     })?)
                 }
                 other => bail!(where_(&format!(
-                    "unknown key {other:?} (expected file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, log_file, read_only, enforce_permissions or locking)"
+                    "unknown key {other:?} (expected file, mountpoint, idle_timeout, compact_on_idle, password_file, password_command, keyfile, log_file, read_only, enforce_permissions or locking)"
                 ))),
             }
         }
@@ -242,6 +246,7 @@ impl Config {
             compact_on_idle,
             password_file,
             password_command,
+            keyfile,
             log_file,
             read_only,
             enforce_permissions,
@@ -351,6 +356,9 @@ fn render(vault: &Vault) -> Vec<String> {
     if let Some(v) = &vault.password_command {
         lines.push(format!("password_command = {v}"));
     }
+    if let Some(v) = &vault.keyfile {
+        lines.push(format!("keyfile = {}", v.display()));
+    }
     if let Some(v) = &vault.log_file {
         lines.push(format!("log_file = {}", v.display()));
     }
@@ -383,6 +391,7 @@ mod tests {
             compact_on_idle: None,
             password_file: None,
             password_command: None,
+            keyfile: None,
             log_file: None,
             read_only: false,
             enforce_permissions: false,
@@ -458,6 +467,7 @@ mod tests {
         v.compact_on_idle = Some("2h".into());
         v.password_file = Some("/pw".into());
         v.password_command = Some("pass show x = y".into());
+        v.keyfile = Some("/key".into());
         v.log_file = Some("/log".into());
         v.read_only = true;
         v.enforce_permissions = true;
@@ -465,7 +475,7 @@ mod tests {
         c.upsert(&v);
         let text = c.to_text();
         assert!(text.starts_with("# coffer vault registry"));
-        assert!(text.ends_with("\n[work]\nfile = /data/work.coffer\nmountpoint = /mnt/work\nidle_timeout = 30m\ncompact_on_idle = 2h\npassword_file = /pw\npassword_command = pass show x = y\nlog_file = /log\nread_only = true\nenforce_permissions = true\nlocking = normal\n"));
+        assert!(text.ends_with("\n[work]\nfile = /data/work.coffer\nmountpoint = /mnt/work\nidle_timeout = 30m\ncompact_on_idle = 2h\npassword_file = /pw\npassword_command = pass show x = y\nkeyfile = /key\nlog_file = /log\nread_only = true\nenforce_permissions = true\nlocking = normal\n"));
         assert_eq!(cfg(&text).vaults().unwrap(), vec![v]);
     }
 

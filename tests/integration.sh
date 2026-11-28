@@ -78,7 +78,7 @@ umnt() {  # umnt CONTAINER MOUNTPOINT
 }
 
 cleanup() {
-    for m in "$MNT" "$WORK/mnt2" "$WORK/mnt3" "$WORK/mnt-old"; do
+    for m in "$MNT" "$WORK/mnt2" "$WORK/mnt3" "$WORK/mnt-old" "$WORK/mnt-key" "$WORK/mnt-argon" "$WORK/mnt-pb"; do
         is_mounted "$m" 2>/dev/null && fusermount3 -u -z "$m" 2>/dev/null
     done
     sleep 0.3
@@ -92,7 +92,10 @@ echo "work:   $WORK"
 
 # ---------------------------------------------------------------------------
 section "create"
-check "create"                          "$COFFER" create "$V" --password-file "$PW"
+# 64M rather than the default 256M: this container is opened a few hundred
+# times below and every open runs Argon2id once. The default gets its own
+# section further down.
+check "create"                          "$COFFER" create "$V" --password-file "$PW" --kdf-memory 64M
 expect_fail "create refuses existing"   "$COFFER" create "$V" --password-file "$PW"
 check "info with right password"        "$COFFER" info "$V" --password-file "$PW"
 expect_fail "info with wrong password"  "$COFFER" info "$V" --password-file "$PW2"
@@ -482,6 +485,277 @@ expect_fail "... and fails" "$COFFER" umount "$MNT"
 eq "umount of a name that is neither says so" "Error: 'no-such-vault' is neither mounted nor a registered vault (see \`coffer list\`)" "$("$COFFER" umount no-such-vault 2>&1)"
 
 # ---------------------------------------------------------------------------
+# A warning only: a weak password is the user's call, and scripts that
+# create containers must keep working.
+section "weak password warning"
+WEAK="$WORK/weak.pw"; printf 'hunter2\n' > "$WEAK"; chmod 600 "$WEAK"
+VW="$WORK/weak.coffer"
+OUT=$("$COFFER" create "$VW" --password-file "$WEAK" 2>&1 >/dev/null); RC=$?
+eq "create with a weak password still succeeds" "0" "$RC"
+check "... and warns" grep -q "warning: weak password - it is only 7 characters long" <<<"$OUT"
+check "the container opens with it" "$COFFER" info "$VW" --password-file "$WEAK"
+eq "no warning for a passphrase" "" "$("$COFFER" create "$WORK/strong.coffer" --password-file "$PW" 2>&1 >/dev/null)"
+eq "no warning when merely opening with a weak password" "" "$("$COFFER" info "$VW" --password-file "$WEAK" 2>&1 >/dev/null)"
+OUT=$("$COFFER" passwd "$WORK/strong.coffer" --password-file "$PW" --new-password-file "$WEAK" 2>&1 >/dev/null); RC=$?
+eq "passwd to a weak password still succeeds" "0" "$RC"
+check "... and warns" grep -q "warning: weak password" <<<"$OUT"
+check "the weak password is in effect" "$COFFER" info "$WORK/strong.coffer" --password-file "$WEAK"
+eq "passwd to a strong password does not warn" "" "$("$COFFER" passwd "$VW" --password-file "$WEAK" --new-password-file "$PW" 2>&1 >/dev/null)"
+
+# ---------------------------------------------------------------------------
+# Optional, chosen per container at create time: with --keyfile the
+# container opens only with the password *and* that file.
+section "keyfile as a second factor"
+VK="$WORK/keyed.coffer"; KEY="$WORK/keyed.key"; KEY2="$WORK/keyed2.key"; MK="$WORK/mnt-key"
+check "create --keyfile generates a missing keyfile" bash -c "'$COFFER' create '$VK' --password-file '$PW' --keyfile '$KEY' | grep -q 'generated keyfile'"
+eq "generated keyfile is 64 bytes" "64" "$(stat -c %s "$KEY")"
+eq "generated keyfile is private" "600" "$(stat -c %a "$KEY")"
+expect_fail "password alone does not open it" "$COFFER" info "$VK" --password-file "$PW"
+check "the error names the keyfile" bash -c "'$COFFER' info '$VK' --password-file '$PW' 2>&1 | grep -q 'missing or wrong --keyfile'"
+check "password and keyfile open it" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$KEY"
+expect_fail "wrong password with the right keyfile" "$COFFER" info "$VK" --password-file "$PW2" --keyfile "$KEY"
+head -c 64 /dev/urandom > "$WORK/other.key"
+expect_fail "right password with another keyfile" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$WORK/other.key"
+expect_fail "a keyfile that does not exist is an error, not generated" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$WORK/absent.key"
+check "... and still does not exist" test ! -e "$WORK/absent.key"
+: > "$WORK/empty.key"
+expect_fail "an empty keyfile is refused" "$COFFER" create "$WORK/empty-key.coffer" --password-file "$PW" --keyfile "$WORK/empty.key"
+check "... and no container was made" test ! -e "$WORK/empty-key.coffer"
+expect_fail "create over an existing container" "$COFFER" create "$VK" --password-file "$PW" --keyfile "$WORK/stray.key"
+check "... generates no stray keyfile" test ! -e "$WORK/stray.key"
+check "a container without keyfile ignores none being given" "$COFFER" info "$V" --password-file "$PW"
+expect_fail "a container without keyfile does not open with one" "$COFFER" info "$V" --password-file "$PW" --keyfile "$KEY"
+printf 'any existing file works as a keyfile\n' > "$WORK/text.key"
+check "create with an existing file as keyfile" "$COFFER" create "$WORK/text-key.coffer" --password-file "$PW" --keyfile "$WORK/text.key"
+eq "... which is left untouched" "any existing file works as a keyfile" "$(cat "$WORK/text.key")"
+check "... and opens the container" "$COFFER" check "$WORK/text-key.coffer" --password-file "$PW" --keyfile "$WORK/text.key"
+check "mount with keyfile" bash -c "mkdir -p '$MK' && '$COFFER' mount '$VK' '$MK' --password-file '$PW' --keyfile '$KEY' --locking exclusive >/dev/null && wait_mounted '$MK'"
+check "write"              bash -c "echo keyed > '$MK/f'"
+check "backup through the exclusive mount" bash -c "'$COFFER' backup '$VK' '$WORK/keyed-backup.coffer' --password-file '$PW' --keyfile '$KEY' | grep -q 'by the running mount'"
+expect_fail "backup through the mount without the keyfile" "$COFFER" backup "$VK" "$WORK/keyed-bad.coffer" --password-file "$PW"
+check "umount"             umnt "$VK" "$MK"
+expect_fail "the backup needs the keyfile too" "$COFFER" check "$WORK/keyed-backup.coffer" --password-file "$PW"
+check "the backup opens with password and keyfile" "$COFFER" check "$WORK/keyed-backup.coffer" --password-file "$PW" --keyfile "$KEY"
+expect_fail "mount without the keyfile" "$COFFER" mount "$VK" "$MK" --password-file "$PW"
+check "compact with keyfile" "$COFFER" compact "$VK" --password-file "$PW" --keyfile "$KEY"
+check "passwd keeps the keyfile" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW2" --keyfile "$KEY"
+check "new password with the keyfile" "$COFFER" info "$VK" --password-file "$PW2" --keyfile "$KEY"
+expect_fail "new password alone" "$COFFER" info "$VK" --password-file "$PW2"
+check "passwd --new-keyfile switches the keyfile" bash -c "'$COFFER' passwd '$VK' --password-file '$PW2' --new-password-file '$PW' --keyfile '$KEY' --new-keyfile '$KEY2' | grep -q 'generated keyfile'"
+expect_fail "the old keyfile no longer opens it" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$KEY"
+check "the new keyfile does" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$KEY2"
+expect_fail "--new-keyfile with --remove-keyfile is refused" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW" --keyfile "$KEY2" --new-keyfile "$KEY" --remove-keyfile
+check "add --keyfile stores it" bash -c "'$COFFER' add keyed '$VK' '$MK' --password-file '$PW' --keyfile '$KEY2' >/dev/null && grep -qx 'keyfile = $KEY2' '$COFFER_CONFIG'"
+expect_fail "add --keyfile with a missing file" "$COFFER" add keyed-bad "$VK" "$MK" --keyfile "$WORK/absent.key"
+check "mount by alias uses the stored keyfile" bash -c "'$COFFER' mount keyed >/dev/null && wait_mounted '$MK'"
+eq "content written before is there" "keyed" "$(cat "$MK/f")"
+check "umount by alias"    bash -c "'$COFFER' umount keyed >/dev/null && wait_unmounted '$MK' && wait_lock_free '$VK'"
+check "check by alias uses the stored keyfile" "$COFFER" check keyed --password-file "$PW"
+expect_fail "the same by path needs --keyfile" "$COFFER" check "$VK" --password-file "$PW"
+check "passwd --remove-keyfile" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW" --keyfile "$KEY2" --remove-keyfile
+check "the password alone opens it now" "$COFFER" info "$VK" --password-file "$PW"
+expect_fail "... and the keyfile no longer fits" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$KEY2"
+check "passwd --new-keyfile adds one to a container without" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW" --new-keyfile "$KEY"
+check "it needs the keyfile again" "$COFFER" info "$VK" --password-file "$PW" --keyfile "$KEY"
+expect_fail "... and no longer opens without" "$COFFER" info "$VK" --password-file "$PW"
+expect_fail "the container cannot become its own keyfile" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW" --keyfile "$KEY" --new-keyfile "$VK"
+check "... and says so"    bash -c "'$COFFER' passwd '$VK' --password-file '$PW' --new-password-file '$PW' --keyfile '$KEY' --new-keyfile '$VK' 2>&1 | grep -q 'cannot be its own keyfile'"
+ln "$VK" "$WORK/keyed-alias.key"
+expect_fail "nor under another name for the same file" "$COFFER" passwd "$VK" --password-file "$PW" --new-password-file "$PW" --keyfile "$KEY" --new-keyfile "$WORK/keyed-alias.key"
+rm -f "$WORK/keyed-alias.key"
+check "it still opens as before" "$COFFER" check "$VK" --password-file "$PW" --keyfile "$KEY"
+expect_fail "create refuses the new container's own path as keyfile" "$COFFER" create "$WORK/self.coffer" --password-file "$PW" --keyfile "$WORK/self.coffer"
+check "... and makes neither file" test ! -e "$WORK/self.coffer"
+check "create --save stores the keyfile" bash -c "'$COFFER' create '$WORK/keyed-saved.coffer' --password-file '$PW' --keyfile '$WORK/saved.key' --save keyed-saved --mountpoint '$MK' >/dev/null && grep -qx 'keyfile = $WORK/saved.key' '$COFFER_CONFIG'"
+check "info by that alias" "$COFFER" info keyed-saved --password-file "$PW"
+check "remove the aliases" bash -c "'$COFFER' remove keyed >/dev/null && '$COFFER' remove keyed-saved >/dev/null"
+
+# ---------------------------------------------------------------------------
+# Container format 3: the key comes out of Argon2id, and the salt the file
+# starts with says so ("COF\x03", then memory, passes, lanes).
+section "Argon2id key derivation"
+salt_head() { head -c "${2:-4}" "$1" | od -A n -t x1 | tr -d ' \n'; }
+info_kdf()  { "$COFFER" info "$1" --password-file "${2:-$PW}" ${3:+--keyfile "$3"} | sed -n 's/^Key derivation: *//p'; }
+VA="$WORK/argon.coffer"; MA="$WORK/mnt-argon"; mkdir -p "$MA"
+check "create (default)"   "$COFFER" create "$VA" --password-file "$PW"
+eq "the salt carries magic and parameters (256 MiB, 3 passes, 1 lane)" "434f4603120301" "$(salt_head "$VA" 7)"
+eq "info names the derivation" "Argon2id, 256 MiB, 3 passes" "$(info_kdf "$VA")"
+eq "the suite's main container was made with 64 MiB" "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$V")"
+expect_fail "wrong password" "$COFFER" info "$VA" --password-file "$PW2"
+check "--kdf-memory 128M"  "$COFFER" create "$WORK/argon128.coffer" --password-file "$PW" --kdf-memory 128M
+eq "... is in the salt"    "434f4603110301" "$(salt_head "$WORK/argon128.coffer" 7)"
+expect_fail "--kdf-memory must be a supported size" "$COFFER" create "$WORK/argon-bad.coffer" --password-file "$PW" --kdf-memory 100M
+expect_fail "... and not below 64M" "$COFFER" create "$WORK/argon-bad.coffer" --password-file "$PW" --kdf-memory 32M
+expect_fail "--kdf-memory with --kdf pbkdf2 is refused" "$COFFER" create "$WORK/argon-bad.coffer" --password-file "$PW" --kdf pbkdf2 --kdf-memory 64M
+check "none of those left a file" test ! -e "$WORK/argon-bad.coffer"
+# A machine without the RAM must get an error, not a crash: the address
+# space limit makes the 256 MiB allocation fail.
+OUT=$(bash -c "ulimit -v 200000; '$COFFER' info '$VA' --password-file '$PW'" 2>&1); RC=$?
+eq "too little memory is an ordinary failure" "1" "$RC"
+check "... that names the cause" grep -q "not enough memory for this container's key derivation: Argon2id needs 256 MiB" <<<"$OUT"
+check "mount"              mnt "$VA" "$MA"
+check "write"              bash -c "cp -a '$WORK/src' '$MA/tree' && echo argon > '$MA/f'"
+check "umount"             umnt "$VA" "$MA"
+SALT=$(salt_head "$VA" 16)
+check "passwd"             "$COFFER" passwd "$VA" --password-file "$PW" --new-password-file "$PW2"
+eq "passwd keeps the salt" "$SALT" "$(salt_head "$VA" 16)"
+expect_fail "old password refused" "$COFFER" info "$VA" --password-file "$PW"
+eq "new password opens it, still Argon2id" "Argon2id, 256 MiB, 3 passes" "$(info_kdf "$VA" "$PW2")"
+check "passwd back"        "$COFFER" passwd "$VA" --password-file "$PW2" --new-password-file "$PW"
+check "backup"             "$COFFER" backup "$VA" "$WORK/argon-backup.coffer" --password-file "$PW"
+eq "the backup has the same salt" "$SALT" "$(salt_head "$WORK/argon-backup.coffer" 16)"
+check "the backup opens with the password" "$COFFER" check "$WORK/argon-backup.coffer" --password-file "$PW"
+check "compact"            "$COFFER" compact "$VA" --password-file "$PW"
+eq "compact keeps the salt" "$SALT" "$(salt_head "$VA" 16)"
+check "check after all that" "$COFFER" check "$VA" --password-file "$PW"
+check "mount again"        mnt "$VA" "$MA"
+check "tree intact"        diff -r "$WORK/src" "$MA/tree"
+check "umount"             umnt "$VA" "$MA"
+
+# ---------------------------------------------------------------------------
+# `coffer upgrade` moves a PBKDF2 container to Argon2id by writing a
+# second container and swapping the two. What it must never do is leave
+# the user without a container that opens - checked here after a clean
+# run, after refusals, and after being killed at various points.
+section "upgrade to Argon2id"
+VP="$WORK/pb.coffer"; MP="$WORK/mnt-pb"; mkdir -p "$MP"
+check "create --kdf pbkdf2" "$COFFER" create "$VP" --password-file "$PW" --kdf pbkdf2
+eq "info names PBKDF2"     "PBKDF2-HMAC-SHA512, 256,000 iterations" "$(info_kdf "$VP")"
+check "info points at upgrade" bash -c "'$COFFER' info '$VP' --password-file '$PW' | grep -q 'coffer upgrade'"
+check "its salt is SQLCipher's own" bash -c "[ \"\$(head -c 4 '$VP' | od -A n -t x1 | tr -d ' \n')\" != 434f4603 ]"
+check "mount"              bash -c "'$COFFER' mount '$VP' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+check "fill it"            bash -c "cp -a '$WORK/src' '$MP/tree' && dd if=/dev/urandom of='$MP/blob' bs=1M count=40 status=none && echo linked > '$MP/a' && ln '$MP/a' '$MP/b' && ln -s a '$MP/s' && setfattr -n user.kept -v yes '$MP/a'"
+LISTING=$(cd "$MP" && find . -type f -exec sha256sum {} + | sort | sha256sum)
+check "umount"             umnt "$VP" "$MP"
+cp "$VP" "$WORK/pb.fresh"
+for d in 1 2 3 4; do cp "$VP" "$WORK/kill$d.coffer"; done
+cp "$VP" "$WORK/pb-mem.coffer"; cp "$VP" "$WORK/pb-refuse.coffer"
+
+expect_fail "upgrade with the wrong password" "$COFFER" upgrade "$VP" --password-file "$PW2"
+check "... changed nothing" cmp -s "$VP" "$WORK/pb.fresh"
+check "... and left nothing behind" bash -c "! ls '$WORK' | grep -q -e '^pb.coffer.upgrading' -e '^pb.coffer.before-upgrade'"
+check "mount it"           bash -c "'$COFFER' mount '$VP' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+expect_fail "upgrade refused while mounted" "$COFFER" upgrade "$VP" --password-file "$PW"
+check "umount"             umnt "$VP" "$MP"
+# The reference for "the original is kept byte for byte", taken now: the
+# mount just above may have written to the container.
+cp "$VP" "$WORK/pb.original"
+# What an interrupted run leaves is thrown away, not trusted.
+echo "left over from an interrupted upgrade" > "$VP.upgrading"; echo junk > "$VP.upgrading-wal"
+# And so is a log left beside the name the old container will be kept
+# under: nothing of that name exists, so it belongs to nobody.
+echo "orphan of a kept container deleted long ago" > "$VP.before-upgrade-wal"
+
+OUT=$("$COFFER" upgrade "$VP" --password-file "$PW" 2>&1); RC=$?
+eq "upgrade succeeds"      "0" "$RC"
+check "... says what it did" grep -q "now derives its key with Argon2id, 256 MiB, 3 passes" <<<"$OUT"
+check "... and where the old container is" grep -q "kept as $VP.before-upgrade" <<<"$OUT"
+eq "the container now starts with a format 3 salt" "434f4603120301" "$(salt_head "$VP" 7)"
+eq "info agrees"           "Argon2id, 256 MiB, 3 passes" "$(info_kdf "$VP")"
+check "the container as it was is kept byte for byte" cmp -s "$VP.before-upgrade" "$WORK/pb.original"
+check "the orphaned log beside that name is gone" bash -c "! grep -q orphan '$VP.before-upgrade-wal' 2>/dev/null"
+eq "... and still opens, as PBKDF2" "PBKDF2-HMAC-SHA512, 256,000 iterations" "$(info_kdf "$VP.before-upgrade")"
+check "no temporary copy is left" bash -c "! ls '$WORK' | grep -q '^pb.coffer.upgrading'"
+eq "the upgraded container keeps its mode" "600" "$(stat -c %a "$VP")"
+check "it passes check"    "$COFFER" check "$VP" --password-file "$PW"
+expect_fail "the wrong password still fails" "$COFFER" info "$VP" --password-file "$PW2"
+check "mount the upgraded container" bash -c "'$COFFER' mount '$VP' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+eq "every file is there, bit for bit" "$LISTING" "$(cd "$MP" && find . -type f -exec sha256sum {} + | sort | sha256sum)"
+check "the tree matches its source" diff -r "$WORK/src" "$MP/tree"
+eq "hard link kept"        "2" "$(stat -c %h "$MP/a")"
+eq "symlink kept"          "a" "$(readlink "$MP/s")"
+eq "xattr kept"            "yes" "$(getfattr -n user.kept --only-values "$MP/a" 2>/dev/null)"
+check "and it is writable" bash -c "echo after > '$MP/after-upgrade'"
+check "umount"             umnt "$VP" "$MP"
+OUT=$("$COFFER" upgrade "$VP" --password-file "$PW" 2>&1); RC=$?
+eq "upgrading again is a no-op" "0" "$RC"
+check "... and says so"    grep -q "nothing to do" <<<"$OUT"
+expect_fail "another upgrade refuses to overwrite the kept container" "$COFFER" upgrade "$VP" --password-file "$PW" --kdf-memory 64M
+check "... and names it"   bash -c "'$COFFER' upgrade '$VP' --password-file '$PW' --kdf-memory 64M 2>&1 | grep -q 'before-upgrade exists'"
+eq "... leaving the container as it was" "Argon2id, 256 MiB, 3 passes" "$(info_kdf "$VP")"
+rm -f "$VP.before-upgrade" "$VP.before-upgrade-wal" "$VP.before-upgrade-shm"
+check "with the kept one gone, --kdf-memory changes the parameters" "$COFFER" upgrade "$VP" --password-file "$PW" --kdf-memory 64M
+eq "now 64 MiB"            "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$VP")"
+check "still passes check" "$COFFER" check "$VP" --password-file "$PW"
+check "upgrade by alias"   bash -c "'$COFFER' add up '$WORK/pb-mem.coffer' '$MP' >/dev/null && '$COFFER' upgrade up --password-file '$PW' --kdf-memory 128M >/dev/null"
+eq "... upgraded the registered file" "Argon2id, 128 MiB, 3 passes" "$(info_kdf "$WORK/pb-mem.coffer")"
+check "remove the alias"   "$COFFER" remove up
+expect_fail "upgrade --kdf-memory with an unsupported size" "$COFFER" upgrade "$WORK/pb-refuse.coffer" --password-file "$PW" --kdf-memory 3G
+check "... changed nothing" cmp -s "$WORK/pb-refuse.coffer" "$WORK/pb.fresh"
+# Through a symlink the real file is replaced, not the link.
+ln -s pb-refuse.coffer "$WORK/pb-link.coffer"
+check "upgrade through a symlink" "$COFFER" upgrade "$WORK/pb-link.coffer" --password-file "$PW" --kdf-memory 64M
+check "the link is still a link" test -L "$WORK/pb-link.coffer"
+eq "and the file behind it was upgraded" "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$WORK/pb-refuse.coffer")"
+
+# Killed at four different moments - while deriving the key, copying,
+# verifying, or (on a fast machine) already finished. Whatever the moment:
+# the container's name must lead to a container that opens and holds
+# everything, and a second run must finish the job.
+DELAYS=(0 0.2 0.5 0.9 1.4)
+for d in 1 2 3 4; do
+    K="$WORK/kill$d.coffer"
+    "$COFFER" upgrade "$K" --password-file "$PW" --kdf-memory 64M >/dev/null 2>&1 &
+    UP=$!
+    sleep "${DELAYS[$d]}"
+    kill -9 "$UP" 2>/dev/null
+    wait "$UP" 2>/dev/null
+    check "kill $d: the container still opens"    "$COFFER" check "$K" --password-file "$PW"
+    check "kill $d: a second upgrade completes"   "$COFFER" upgrade "$K" --password-file "$PW" --kdf-memory 64M
+    eq    "kill $d: it is Argon2id afterwards"    "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$K")"
+    check "kill $d: no temporary copy is left"    bash -c "! ls '$WORK' | grep -q '^kill$d.coffer.upgrading'"
+    check "kill $d: mount"                        bash -c "'$COFFER' mount '$K' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+    eq    "kill $d: every file is there, bit for bit" "$LISTING" "$(cd "$MP" && find . -type f -exec sha256sum {} + | sort | sha256sum)"
+    check "kill $d: umount"                       umnt "$K" "$MP"
+done
+# The two states a kill inside the final swap can leave, made by hand
+# since no sleep hits a window that narrow. First: the old content already
+# has its second name, the new file is not in place yet.
+S1="$WORK/swap1.coffer"; cp "$WORK/pb.fresh" "$S1"; ln "$S1" "$S1.before-upgrade"
+check "interrupted swap (hard link made): upgrade completes" "$COFFER" upgrade "$S1" --password-file "$PW" --kdf-memory 64M
+eq    "... as Argon2id"    "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$S1")"
+check "... keeping the original" cmp -s "$S1.before-upgrade" "$WORK/pb.fresh"
+# Second, on a filesystem without hard links: the container was moved
+# aside and its name is gone.
+S2="$WORK/swap2.coffer"; cp "$WORK/pb.fresh" "$S2.before-upgrade"
+OUT=$("$COFFER" upgrade "$S2" --password-file "$PW" --kdf-memory 64M 2>&1); RC=$?
+eq    "interrupted swap (moved aside): upgrade completes" "0" "$RC"
+check "... and says it put the container back first" grep -q "left by an interrupted upgrade" <<<"$OUT"
+eq    "... as Argon2id"    "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$S2")"
+check "... keeping the original" cmp -s "$S2.before-upgrade" "$WORK/pb.fresh"
+
+# Third, behind a symlink: the link is still there, its target is not.
+S3="$WORK/swap3-real.coffer"; cp "$WORK/pb.fresh" "$S3.before-upgrade"; ln -s swap3-real.coffer "$WORK/swap3-link.coffer"
+check "interrupted swap behind a symlink: upgrade completes" "$COFFER" upgrade "$WORK/swap3-link.coffer" --password-file "$PW" --kdf-memory 64M
+eq    "... as Argon2id"    "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$S3")"
+
+# A container whose mount was killed still has its write-ahead log. That
+# log is part of the container: the upgrade has to carry its content over,
+# and must not leave it lying where the new file goes.
+W="$WORK/wal.coffer"; cp "$WORK/pb.fresh" "$W"
+check "mount"              bash -c "'$COFFER' mount '$W' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+check "write, then kill the daemon" bash -c "echo only-in-the-log > '$MP/late' && sync && kill -9 \$(pgrep -f 'coffer mount $W ' | head -1)"
+fusermount3 -u -z "$MP" 2>/dev/null || true
+check "mountpoint released" wait_unmounted "$MP"
+check "lock released"      wait_lock_free "$W"
+check "the log is there"   test -s "$W-wal"
+check "upgrade with a log left behind" "$COFFER" upgrade "$W" --password-file "$PW" --kdf-memory 64M
+eq    "... as Argon2id"    "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$W")"
+check "mount"              bash -c "'$COFFER' mount '$W' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP'"
+eq    "what was only in the log came along" "only-in-the-log" "$(cat "$MP/late")"
+check "umount"             umnt "$W" "$MP"
+check "the kept container has it too" bash -c "'$COFFER' mount '$W.before-upgrade' '$MP' --password-file '$PW' >/dev/null && wait_mounted '$MP' && [ \"\$(cat '$MP/late')\" = only-in-the-log ]"
+check "umount"             umnt "$W.before-upgrade" "$MP"
+
+# A keyfile is part of the passphrase and comes along.
+VKP="$WORK/pb-keyed.coffer"
+check "create --kdf pbkdf2 --keyfile" "$COFFER" create "$VKP" --password-file "$PW" --kdf pbkdf2 --keyfile "$WORK/pb.key"
+expect_fail "upgrade without the keyfile" "$COFFER" upgrade "$VKP" --password-file "$PW"
+check "upgrade with the keyfile" "$COFFER" upgrade "$VKP" --password-file "$PW" --keyfile "$WORK/pb.key" --kdf-memory 64M
+eq "it is Argon2id"        "Argon2id, 64 MiB, 3 passes" "$(info_kdf "$VKP" "$PW" "$WORK/pb.key")"
+expect_fail "and still needs the keyfile" "$COFFER" info "$VKP" --password-file "$PW"
+
+# ---------------------------------------------------------------------------
 section "extended attributes"
 check "mount"              mnt "$V" "$MNT"
 check "file for xattrs"    bash -c "echo hi > '$MNT/xf'"
@@ -656,6 +930,23 @@ if [ -n "${COFFER_PREV:-}" ] && [ -x "$COFFER_PREV" ]; then
     # the daemon. The upgrade line is printed before the fork either way.
     check "a writable mount says it is upgrading" bash -c "'$COFFER' mount '$WORK/old2.coffer' '$OLDM' --password-file '$PW' > '$WORK/upgrade.log' 2>&1 && wait_mounted '$OLDM' && grep -q 'from container format 1 to 2' '$WORK/upgrade.log'"
     check "umount"                umnt "$WORK/old2.coffer" "$OLDM"
+    # `coffer upgrade` on a container the previous release made and filled:
+    # the copy is migrated and re-keyed, the original is not touched - so
+    # the previous release still opens what is kept.
+    OLDU="$WORK/old-up.coffer"
+    check "previous version creates and fills one more" bash -c "'$COFFER_PREV' create '$OLDU' --password-file '$PW' >/dev/null && '$COFFER_PREV' mount '$OLDU' '$OLDM' --password-file '$PW' >/dev/null && wait_mounted '$OLDM' && mkdir -p '$OLDM/d' && echo prev > '$OLDM/d/f' && ln -s d/f '$OLDM/l' && dd if=/dev/urandom of='$OLDM/blob' bs=1M count=8 status=none && sha256sum < '$OLDM/blob' > '$WORK/old-up.sum' && '$COFFER_PREV' umount '$OLDM' >/dev/null && wait_unmounted '$OLDM' && wait_lock_free '$OLDU'"
+    cp "$OLDU" "$WORK/old-up.original"
+    check "upgrade it straight to Argon2id" "$COFFER" upgrade "$OLDU" --password-file "$PW" --kdf-memory 64M
+    check "what is kept is the previous version's file, byte for byte" cmp -s "$OLDU.before-upgrade" "$WORK/old-up.original"
+    check "the previous version still opens what is kept" "$COFFER_PREV" check "$OLDU.before-upgrade" --password-file "$PW"
+    expect_fail "the previous version cannot open the upgraded one" "$COFFER_PREV" check "$OLDU" --password-file "$PW"
+    check "this version mounts the upgraded one" mnt "$OLDU" "$OLDM"
+    eq "its file is there"        "prev" "$(cat "$OLDM/d/f")"
+    eq "its symlink too"          "d/f" "$(readlink "$OLDM/l")"
+    eq "and its data, bit for bit" "$(cat "$WORK/old-up.sum")" "$(sha256sum < "$OLDM/blob")"
+    check "hard links work on it" bash -c "ln '$OLDM/d/f' '$OLDM/d/g' && [ \"\$(stat -c %h '$OLDM/d/f')\" = 2 ]"
+    check "umount"                umnt "$OLDU" "$OLDM"
+    check "it passes check"       "$COFFER" check "$OLDU" --password-file "$PW"
     check "read-only works afterwards" bash -c "'$COFFER' mount '$WORK/old2.coffer' '$OLDM' -r --password-file '$PW' >/dev/null && wait_mounted '$OLDM'"
     check "umount"                umnt "$WORK/old2.coffer" "$OLDM"
 else

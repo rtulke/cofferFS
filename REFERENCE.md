@@ -63,10 +63,186 @@ This was the main ask, so it's worth spelling out:
 
 ### Encryption
 
-SQLCipher defaults: AES-256-CBC per page + HMAC-SHA512, key derived from
-your password with PBKDF2. This is solid, standard, "not the point of the
-project" encryption — nobody had to hand-roll a cipher for this to work
-well. Change the password any time with `coffer passwd <file>`.
+AES-256-CBC per page + HMAC-SHA512, both SQLCipher's. This is solid,
+standard, "not the point of the project" encryption — nobody had to
+hand-roll a cipher for this to work well. What coffer adds is how the key
+comes out of the password (next section). Change the password any time
+with `coffer passwd <file>`.
+
+### What a password guess costs
+
+Whoever has a copy of the container file guesses offline. So:
+
+- **There is no rate limiting, and there cannot be.** The attacker runs
+  their own software on their own hardware; nothing coffer does at runtime
+  - counting failures, sleeping, locking - is in that loop. The one place
+  coffer checks a key as a running service, the control socket of an
+  exclusively locked mount, accepts only the mounting uid and is handed a
+  key that the client already derived.
+- **The price of one guess is the key derivation**, and that is the only
+  dial there is.
+
+Two derivations exist, and a container uses one of them:
+
+| | PBKDF2 (formats 1 and 2) | Argon2id (format 3) |
+|---|---|---|
+| made by | coffer up to 0.2.2, or `create --kdf pbkdf2` | `create` since 0.3.0, or `coffer upgrade` |
+| algorithm | PBKDF2-HMAC-SHA512, 256,000 iterations (SQLCipher's default) | Argon2id v1.3, 256 MiB, 3 passes, 1 lane by default |
+| one guess, one CPU core | about 0.25 s | about 0.7 s |
+| memory per guess | a few kilobytes | 256 MiB (64 MiB to 2 GiB with `--kdf-memory`) |
+| on a graphics card | thousands of guesses per second | bounded by its memory: 24 GiB hold 96 guesses at a time |
+
+A unit test pins the PBKDF2 numbers, and two known-answer tests pin the
+Argon2id derivation against OpenSSL.
+
+`create` and `passwd` also warn about a password that is plainly too
+weak. The check is a deliberately modest heuristic (shorter than 12
+characters, fewer than 6 different characters, digits only, or a single
+kind of character below 20), it never refuses, and passing it is not a
+seal of quality.
+
+### Container format 3: Argon2id
+
+The tables of a format 3 container are those of format 2; `schema_version`
+in `meta` still says 2. What differs is the key, and the one place that
+says so.
+
+**The key.** The passphrase (the password, or password and keyfile folded
+together) goes through Argon2id, and SQLCipher is handed the resulting 32
+bytes as a raw key (`PRAGMA key = "x'<key><salt>'"`), which makes it skip
+PBKDF2 for the encryption key. Its HMAC key is still derived from the
+encryption key as always.
+
+**The salt.** Which derivation applies has to be readable before anything
+can be decrypted, and an SQLCipher file has exactly one unencrypted place:
+the 16-byte salt at offset 0. A format 3 container's salt is chosen by
+coffer:
+
+    byte  0..4   "COF\x03"                  magic
+    byte  4      log2 of the memory in KiB   0x12 = 256 MiB
+    byte  5      passes
+    byte  6      lanes
+    byte  7..16  nine random bytes
+
+The whole 16 bytes are Argon2id's salt, so the parameters are part of the
+key: editing them in the file gives a different key, not a cheaper attack.
+Accepted on reading are 64 MiB to 2 GiB, 1 to 16 passes and 1 to 8 lanes,
+which also bounds what a hostile file can make coffer allocate. The
+derivation memory is allocated up front and its failure is an ordinary
+error ("Argon2id needs 256 MiB of RAM"), not an abort.
+
+**Opening.** `db::unlock` reads the salt. With the magic and valid
+parameters it derives the Argon2id key and keeps the plain passphrase as a
+second candidate; `db::open_container` tries them in order by actually
+opening the database. The second candidate exists because an older
+container's random salt begins with the same four bytes once in four
+billion times, and that container must keep opening - a unit test builds
+exactly that container. The magic with parameters this version does not
+know means "a newer coffer made this", and the error says so.
+
+**Everything else follows from the salt staying put.** `passwd` rekeys
+with a new Argon2id key under the same salt, then opens the container
+again from the new password before reporting success, and puts the old
+key back if that fails. `backup` keys its destination with key *and* salt,
+so the copy starts with the same salt and opens with the same password.
+`compact` (VACUUM) keeps the salt. The mount daemon derives the key once,
+in the foreground, and reuses it for its own connection after the fork.
+
+**Recovering a key without coffer.** The derivation is plain Argon2id;
+with a password of `password` and a container whose first 16 bytes are
+`434f4603100301000102030405060708`:
+
+    openssl kdf -keylen 32 -kdfopt pass:password \
+        -kdfopt hexsalt:434f4603100301000102030405060708 \
+        -kdfopt iter:3 -kdfopt memcost:65536 -kdfopt lanes:1 ARGON2ID
+
+prints the key, and `sqlcipher` opens the container with
+`PRAGMA key = "x'<that key>'";`. (For a container with a keyfile, the
+"password" is the combined passphrase from the next section.)
+
+### `coffer upgrade`
+
+A salt cannot be changed in place - every page's HMAC key depends on it -
+so moving a container to format 3 means writing a new container. That is
+also the only way to do it without ever putting the data at risk, and the
+command is built around that:
+
+1. Takes the exclusive lock (so: not while mounted), reads the password.
+2. If an unclean shutdown left a write-ahead log, folds it into the
+   container first - a plain checkpoint of its own committed content,
+   without the table upgrade a mount would add. Otherwise the container is
+   never written to.
+3. Checks for free space for a second copy, and that
+   `<file>.before-upgrade` does not exist yet.
+4. Copies through SQLite's online backup into `<file>.upgrading`, keyed
+   with a fresh Argon2id salt and key.
+5. Opens the copy writable once (which brings format 1 tables to format 2
+   and checkpoints), closes it, and opens it again *from the password*,
+   through `unlock` - the path every later command takes. Then
+   `PRAGMA integrity_check` (reads and HMAC-verifies every page), the
+   dangling-name and unreachable-file checks, and a comparison of inode
+   and block counts and byte totals with the source.
+6. Makes sure the copy has no write-ahead log or journal left beside it,
+   gives it the container's mode and owner, and flushes it to disk. Then
+   takes the container's lock afresh (on a network filesystem the first
+   one may not have survived the connections closed since) and requires
+   the container to have no log and the same size and modification time
+   as before the copy - anything else means someone wrote to it, and the
+   upgrade stops with nothing changed.
+7. Hard-links the container to `<file>.before-upgrade`, then renames the
+   copy onto the container's name: one `rename(2)`, atomic. The name
+   always leads to a complete container. (Without hard links, FAT on a
+   stick, the container is moved aside first; if a crash hits the instant
+   in between, the next `coffer upgrade` moves it back before doing
+   anything else.)
+8. Opens the result once more from the password, and only reports what
+   it finds: from the rename on the new container may already be in use,
+   so nothing is undone or deleted after it.
+
+Any failure before step 7 removes the copy and leaves everything as it
+was, and a run that was killed is simply repeated - the integration suite
+kills it at four different moments and requires the container to open
+after each. The original is kept, byte for byte, until the user deletes
+it; for a container made by an older release, that release can still open
+it.
+
+Not done automatically on mount, on purpose: it rewrites the whole
+container, needs the space twice, and ends compatibility with 0.2.2 and
+older - all three are the user's call.
+
+### Keyfiles
+
+`create --keyfile FILE` binds a container to a second factor. The
+container is then keyed not with the password but with
+
+    "coffer-keyfile-v1:" + hex(HMAC-SHA256(key = SHA-256(keyfile), message = password))
+
+which then takes the place of the password: it goes through Argon2id in a
+format 3 container, and into SQLCipher's PBKDF2 in an older one. The
+consequences follow directly:
+
+- Without the keyfile an attacker faces a 256-bit unknown whatever the
+  password is. With the keyfile they are back to guessing the password at
+  the key derivation's price - so the two have to be kept apart to be two
+  factors.
+- The keyfile changes nothing about the container format, and the
+  container carries no marker for it. That is why it "simply does not
+  open" without the keyfile, with the same error as a wrong password, and
+  why coffer 0.2.2 and older cannot open it at all.
+- The keyfile is hashed whole, as raw bytes - a trailing newline counts,
+  unlike in a password file. An empty file is refused. A generated one is
+  64 bytes from `/dev/urandom`, created with mode 0600 and never
+  overwritten.
+- A container cannot be its own keyfile, nor can its `-wal` or `-shm`:
+  keying rewrites them, so what was hashed would be gone. `create` and
+  `passwd` refuse that, by path and by inode. Both also verify with the
+  keyfile read from disk a second time, not with the hash taken earlier.
+- `passwd` rekeys, so it is also what changes, adds (`--new-keyfile`) or
+  removes (`--remove-keyfile`) the keyfile. A backup is keyed like its
+  source and needs the same keyfile.
+- The registry key `keyfile` makes it the default for an alias, for
+  `mount` and for `check`, `info`, `backup`, `passwd` and `compact` given
+  that alias. The path is stored, never the content.
 
 ### Handling many files
 
@@ -669,6 +845,18 @@ copy.
   format 2 (see **Hard links**) is done in place on the first writable
   mount and cannot be undone; coffer 0.1.x then refuses it. Take a
   `coffer backup` first if an older installation still has to open it.
+- **Format 3 ends compatibility with 0.2.2 and older.** New containers
+  are keyed through Argon2id (see **Container format 3**) and older
+  releases cannot open them; `coffer create --kdf pbkdf2` makes one they
+  can. `coffer upgrade` moves an existing container over and keeps the
+  original beside it, so the way back is that file, not a downgrade.
+- **Opening needs the derivation memory.** Every command that opens an
+  Argon2id container allocates its memory for about a second - 256 MiB by
+  default. A machine without that much free RAM gets an error; choose a
+  smaller `--kdf-memory` at `create` for containers that have to open on
+  small devices.
+- **The password is the limit.** No key derivation makes a guessable
+  password safe; see **What a password guess costs**.
 - **Deleted space isn't reclaimed automatically.** See **Reclaiming disk
   space** above - `coffer compact` handles this, but it's an occasional,
   manual step, not something that happens on its own.

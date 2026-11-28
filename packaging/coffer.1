@@ -9,10 +9,16 @@ coffer \- growable, user-mountable encrypted single-file containers
 .I file
 .RB [ \-\-max\-size
 .IR SIZE ]
+.RB [ \-\-kdf
+.BR argon2id | pbkdf2 ]
+.RB [ \-\-kdf\-memory
+.IR SIZE ]
 .RB [ \-\-password\-file
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .RB [ \-\-save
 .I ALIAS
 .B \-\-mountpoint
@@ -32,6 +38,8 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .RB [ \-\-read\-only ]
 .RB [ \-\-log
 .IR FILE ]
@@ -52,6 +60,8 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .RB [ \-\-log\-file
 .IR FILE ]
 .RB [ \-\-read\-only ]
@@ -70,6 +80,8 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .br
 .B coffer backup
 .IR file | alias
@@ -78,6 +90,8 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .br
 .B coffer passwd
 .IR file | alias
@@ -85,8 +99,13 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .RB [ \-\-new\-password\-file
 .IR FILE ]
+.RB [ \-\-new\-keyfile
+.IR FILE
+.RB | \-\-remove\-keyfile ]
 .br
 .B coffer info
 .IR file | alias
@@ -94,6 +113,8 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .br
 .B coffer compact
 .IR file | alias
@@ -101,6 +122,19 @@ coffer \- growable, user-mountable encrypted single-file containers
 .IR FILE ]
 .RB [ \-\-password\-command
 .IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
+.br
+.B coffer upgrade
+.IR file | alias
+.RB [ \-\-kdf\-memory
+.IR SIZE ]
+.RB [ \-\-password\-file
+.IR FILE ]
+.RB [ \-\-password\-command
+.IR CMD ]
+.RB [ \-\-keyfile
+.IR FILE ]
 .br
 .B coffer completions
 .I shell
@@ -200,6 +234,29 @@ either becomes the alias's default; a
 .BR \-\-password\-file " or " \-\-password\-command
 on the command line replaces both stored values.
 .PP
+.B \-\-keyfile
+.I FILE
+names a second factor. A container created with
+.B create \-\-keyfile
+opens only with the password
+.I and
+that file; every command that opens it then needs
+.BR \-\-keyfile ,
+and without it fails exactly like a wrong password. The file is used as
+a whole, as raw bytes (a trailing newline counts); its content is never
+stored anywhere, only combined with the password. Whether a container
+needs a keyfile is decided when it is created and is not visible from
+the outside. Stored with
+.B add
+or
+.BR \-\-save ,
+the path becomes the alias's default, for
+.B mount
+and for every other command given that alias. A world\- or
+group\-readable keyfile prints a warning. Lose the keyfile and the
+container cannot be opened again; keep a copy, and keep it apart from
+the container.
+.PP
 Wherever a command takes a container
 .IR file ,
 the alias of a vault registered in
@@ -258,6 +315,25 @@ to reject writes past a fixed ceiling with ENOSPC instead. With
 .BR \-\-password\-file ,
 the password is read once from the given file instead of prompted for
 twice. With
+.B \-\-keyfile
+.I FILE
+the container is bound to that file as a second factor (see above); if
+.I FILE
+does not exist it is created with 64 random bytes and mode 0600, and an
+existing file is used as it is and never modified. A password that is
+plainly too weak (short, digits only, one kind of character) draws a
+warning but is accepted. The key is derived from the password with
+Argon2id, using 256 MiB of memory;
+.B \-\-kdf\-memory
+.I SIZE
+sets that to
+.BR 64M ", " 128M ", " 256M ", " 512M ", " 1G " or " 2G
+(every machine that opens the container needs that much free memory each
+time), and
+.B \-\-kdf pbkdf2
+makes a container keyed the old way, which
+.B coffer
+0.2.2 and older can still open. With
 .B \-\-save
 .I ALIAS
 (which requires
@@ -429,7 +505,7 @@ the mount daemon exits and releases the container's lock right away instead
 of lingering until the last holder lets go; anything that still had files
 open there gets I/O errors from then on.
 .TP
-.BI "add " alias " " file " " mountpoint " [\-\-idle\-timeout " DURATION "] [\-\-compact\-on\-idle " DURATION "] [\-\-password\-file " FILE "] [\-\-password\-command " CMD "] [\-\-log\-file " FILE "] [\-\-read\-only] [\-\-enforce\-permissions]
+.BI "add " alias " " file " " mountpoint " [\-\-idle\-timeout " DURATION "] [\-\-compact\-on\-idle " DURATION "] [\-\-password\-file " FILE "] [\-\-password\-command " CMD "] [\-\-keyfile " FILE "] [\-\-log\-file " FILE "] [\-\-read\-only] [\-\-enforce\-permissions]
 Register
 .I file
 (which must already exist) and
@@ -495,9 +571,25 @@ the new password twice (with confirmation), unless
 are given. Refuses to run while
 .I file
 is mounted.
+A container with a keyfile needs
+.BR \-\-keyfile ,
+and keeps that keyfile unless told otherwise:
+.B \-\-new\-keyfile
+.I FILE
+switches to another one (generated if it does not exist) or adds one to
+a container that has none,
+.B \-\-remove\-keyfile
+goes back to the password alone. Neither touches the registry; adjust a
+stored
+.B keyfile
+with
+.BR "coffer add" .
+A weak new password draws the same warning as in
+.BR create .
 .TP
 .BI "info " file | alias
-Print on-disk size, logical data used, the configured size ceiling (if
+Print the key derivation in use (Argon2id with its parameters, or
+PBKDF2), on-disk size, logical data used, the configured size ceiling (if
 any), and directory/file/symlink counts. Safe to run while
 .I file
 is mounted.
@@ -511,6 +603,34 @@ roughly twice the container's current size in free disk space while it
 runs. Refuses to run while
 .I file
 is mounted.
+.TP
+.BI "upgrade " file | alias
+Move a container from PBKDF2 to Argon2id key derivation (container
+format 3). The container itself is only read: a re\-keyed copy is written
+beside it as
+.IR file .upgrading ,
+closed, opened again from the password, read and verified page by page
+and compared with the original. Only then does the copy take the
+container's name, in one atomic rename, so that name leads to a complete
+container at every moment. The container as it was is kept as
+.IR file .before\-upgrade
+and still opens with the same password; delete it once satisfied. Until
+then it must be deleted or moved before another
+.B upgrade
+of the same container. Any failure before the rename removes the copy and
+changes nothing, and an interrupted run is simply repeated. Needs free
+space for a second copy of the container and refuses to run while
+.I file
+is mounted. Password and keyfile stay the same.
+.B \-\-kdf\-memory
+.I SIZE
+chooses the Argon2id memory as in
+.BR create ,
+and also changes it for a container that already uses Argon2id.
+Afterwards
+.B coffer
+0.2.2 and older cannot open the container, and backups made earlier keep
+their old key derivation.
 .TP
 .BI "completions " shell
 Print a shell completion script for
@@ -564,7 +684,7 @@ The per-user vault registry: one
 section per registered vault, with
 .BR file " and " mountpoint
 lines and optionally
-.BR idle_timeout ", " compact_on_idle ", " password_file ", " password_command ", " log_file ", " read_only ", " enforce_permissions " and " locking
+.BR idle_timeout ", " compact_on_idle ", " password_file ", " password_command ", " keyfile ", " log_file ", " read_only ", " enforce_permissions " and " locking
 (same formats as the corresponding flags;
 .B read_only
 takes true or false). Written atomically with mode
@@ -598,6 +718,50 @@ adds no secrecy either \- it only makes
 .BR chmod (1)
 inside the container mean what it says. The FUSE mount itself is only
 accessible to the mounting user by default.
+.PP
+The container is as safe as its password. Whoever obtains a copy of the
+file can try passwords offline, at the speed of their own hardware;
+.B coffer
+takes no part in that, so there is nothing it could count, delay or
+lock. What a guess costs is one key derivation. Containers made by
+.B create
+since 0.3.0, or moved there by
+.BR upgrade ,
+use Argon2id (version 1.3; 256 MiB of memory and 3 passes unless
+.B \-\-kdf\-memory
+said otherwise): about a second per guess on a CPU core, and, being
+memory\-hard, the full amount of memory for each guess running at the
+same time \- which is what keeps graphics cards from trying thousands at
+once. Older containers use SQLCipher's PBKDF2\-HMAC\-SHA512 with 256,000
+iterations, which needs next to no memory and is correspondingly cheap to
+parallelize.
+.B coffer info
+shows which. Neither rescues a password from a word list; a passphrase of
+five or more random words, or twelve random characters, holds against
+both.
+.B create
+and
+.B passwd
+warn about a password that is plainly too weak, and only warn.
+.PP
+An Argon2id container starts with a 16\-byte salt that
+.B coffer
+chooses: the bytes "COF", 0x03, the base\-2 logarithm of the memory in
+KiB, the number of passes, the number of lanes, and nine random bytes.
+The whole salt enters the derivation, so the parameters cannot be lowered
+without changing the key. Apart from that salt the file does not differ
+from an older container.
+.PP
+A keyfile
+.RB ( \-\-keyfile )
+removes that dependence for as long as the attacker lacks the file: the
+container is then keyed with an HMAC\-SHA256 of the password under the
+keyfile's SHA\-256, a 256\-bit unknown. An attacker who has both the
+container and the keyfile is back to guessing the password, so a keyfile
+stored beside the container adds nothing. Neither a container with a
+keyfile nor one keyed through Argon2id can be opened by
+.B coffer
+0.2.2 or older.
 .SH BUGS
 SQLCipher has a confirmed upstream bug where
 .B "PRAGMA cipher_integrity_check"

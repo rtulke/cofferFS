@@ -1,3 +1,4 @@
+use crate::kdf;
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use std::fs::{File, OpenOptions};
@@ -281,8 +282,217 @@ pub fn create_container(path: &Path, password: &str, max_size: u64) -> Result<()
     Ok(())
 }
 
+/// Opens with one known key literal. Commands that start from what the
+/// user typed go through `unlock` and `open_container` instead, which
+/// work out which literal that is.
 pub fn open_db(path: &Path, password: &str, readonly: bool) -> Result<Connection> {
     open_db_with(path, password, readonly, false)
+}
+
+/// The key did not fit. Its own type so `open_container` can tell this
+/// from every other way an open can fail and try the next candidate.
+#[derive(Debug)]
+pub struct WrongKey;
+
+impl std::fmt::Display for WrongKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("wrong password (or a missing or wrong --keyfile), or the file is not a coffer container")
+    }
+}
+
+impl std::error::Error for WrongKey {}
+
+/// How a container's key comes out of the passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kdf {
+    /// SQLCipher's own PBKDF2-HMAC-SHA512 (container formats 1 and 2).
+    Pbkdf2,
+    /// Argon2id first, the result handed over as a raw key (format 3).
+    Argon2id(kdf::Argon2Params),
+}
+
+impl Kdf {
+    pub fn describe(self) -> String {
+        match self {
+            Kdf::Pbkdf2 => "PBKDF2-HMAC-SHA512, 256,000 iterations".to_string(),
+            Kdf::Argon2id(params) => format!("Argon2id, {}", params.describe()),
+        }
+    }
+}
+
+/// What goes into `PRAGMA key` for one container: the passphrase itself
+/// (PBKDF2), or an Argon2id-derived raw key together with the container's
+/// salt. Derefs to that literal, so it goes wherever a key literal does -
+/// `open_db`, the backup's destination, the mount daemon's own connection,
+/// the control socket. Carrying the salt is what lets a backup keyed with
+/// it start with the same salt and so open with the same password.
+pub struct Key {
+    literal: Zeroizing<String>,
+    pub kdf: Kdf,
+}
+
+/// Never the literal: a key must not end up in a log or a panic message.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Key({:?}, <redacted>)", self.kdf)
+    }
+}
+
+impl std::ops::Deref for Key {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.literal
+    }
+}
+
+impl Key {
+    fn pbkdf2(secret: &str) -> Key {
+        Key { literal: Zeroizing::new(secret.to_string()), kdf: Kdf::Pbkdf2 }
+    }
+
+    fn argon2id(secret: &str, salt: &[u8; kdf::SALT_LEN], params: kdf::Argon2Params) -> Result<Key> {
+        let raw = kdf::derive(secret, salt, params)?;
+        Ok(Key { literal: kdf::raw_key_literal(&raw, Some(salt)), kdf: Kdf::Argon2id(params) })
+    }
+
+    /// This key as `PRAGMA rekey` takes it: an Argon2id key without its
+    /// salt (a rekey never changes the salt), a passphrase as it is.
+    pub fn rekey_form(&self) -> Zeroizing<String> {
+        match self.kdf {
+            Kdf::Pbkdf2 => self.literal.clone(),
+            Kdf::Argon2id(_) => {
+                let mut out = Zeroizing::new(self.literal[..2 + 2 * kdf::KEY_LEN].to_string());
+                out.push('\'');
+                out
+            }
+        }
+    }
+
+    /// The key for a container that does not exist yet: PBKDF2 leaves the
+    /// salt to SQLCipher, Argon2id picks one that carries its parameters.
+    pub fn for_new_container(secret: &str, kdf: Kdf) -> Result<Key> {
+        match kdf {
+            Kdf::Pbkdf2 => Ok(Key::pbkdf2(secret)),
+            Kdf::Argon2id(params) => Key::argon2id(secret, &params.new_salt()?, params),
+        }
+    }
+}
+
+/// The keys a passphrase could mean for one container, in the order to
+/// try them (see `unlock`).
+pub struct Candidates {
+    keys: Vec<Key>,
+    /// The salt looks like a newer coffer's; say so if nothing fits.
+    newer_format: bool,
+}
+
+impl Candidates {
+    pub fn iter(&self) -> impl Iterator<Item = &Key> {
+        self.keys.iter()
+    }
+
+    fn wrong_key_error(&self) -> anyhow::Error {
+        if self.newer_format {
+            anyhow::anyhow!(
+                "wrong password (or a missing or wrong --keyfile) - or the container was made by a newer \
+coffer: its key derivation parameters are not ones this version knows"
+            )
+        } else {
+            anyhow::Error::new(WrongKey)
+        }
+    }
+}
+
+/// The salt an SQLCipher file starts with, if the file is long enough to
+/// have one. Through `lock` when the caller holds the container's lock:
+/// that descriptor is already open, and opening and closing another one
+/// would drop the lock on a network filesystem (the kernel emulates
+/// flock() with fcntl() locks there, and those go when *any* descriptor of
+/// the file is closed). Without a lock the file is opened briefly - which
+/// is only safe before this process has any connection to the container,
+/// for the same reason, and that is how every caller uses it.
+pub fn read_salt(path: &Path, lock: Option<&File>) -> Result<Option<[u8; kdf::SALT_LEN]>> {
+    use std::os::unix::fs::FileExt;
+    let opened;
+    let file = match lock {
+        Some(file) => file,
+        None => {
+            opened = File::open(path).with_context(|| path.display().to_string())?;
+            &opened
+        }
+    };
+    let mut salt = [0u8; kdf::SALT_LEN];
+    match file.read_exact_at(&mut salt, 0) {
+        Ok(()) => Ok(Some(salt)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Turns the passphrase (password, or password and keyfile - see
+/// secret.rs) into the key candidates for `path`.
+///
+/// The container's salt decides: one that carries Argon2id parameters
+/// means the Argon2id key, any other means the passphrase as it is, for
+/// SQLCipher's PBKDF2. Behind an Argon2id key the passphrase is kept as a
+/// second candidate: an older container's random salt starts with the
+/// same four bytes once in four billion times, and that container must
+/// keep opening. Nothing is verified here - `open_container` does that by
+/// opening, which is the only check that also sees what is still in the
+/// write-ahead log.
+pub fn unlock(path: &Path, lock: Option<&File>, secret: &str) -> Result<Candidates> {
+    let kind = read_salt(path, lock)?.map(|salt| (kdf::classify(&salt), salt));
+    Ok(match kind {
+        Some((kdf::SaltKind::Argon2id(params), salt)) => {
+            Candidates { keys: vec![Key::argon2id(secret, &salt, params)?, Key::pbkdf2(secret)], newer_format: false }
+        }
+        Some((kdf::SaltKind::Unsupported, _)) => Candidates { keys: vec![Key::pbkdf2(secret)], newer_format: true },
+        Some((kdf::SaltKind::Plain, _)) | None => Candidates { keys: vec![Key::pbkdf2(secret)], newer_format: false },
+    })
+}
+
+/// Opens `path` with whichever candidate fits and says which one that
+/// was. Only "this key is wrong" moves on to the next candidate; a
+/// container that is mounted exclusively, or any other failure, is
+/// reported as it is.
+pub fn open_container<'a>(path: &Path, candidates: &'a Candidates, readonly: bool) -> Result<(Connection, &'a Key)> {
+    for key in candidates.iter() {
+        match open_db_with(path, key, readonly, false) {
+            Ok(con) => return Ok((con, key)),
+            Err(e) if e.is::<WrongKey>() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(candidates.wrong_key_error())
+}
+
+/// Folds a container's write-ahead log into its main file and does
+/// nothing else. Not `open_db`: a writable open there also brings a format
+/// 1 container to the current tables, and `upgrade` must leave the
+/// container it keeps exactly as its user had it.
+pub fn fold_in_wal(path: &Path, key: &str) -> Result<()> {
+    let con = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    silence_sqlcipher_log(&con)?;
+    con.execute_batch(&pragma_key_sql("key", key))?;
+    con.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).map_err(|_| anyhow::Error::new(WrongKey))?;
+    con.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
+/// The key `new_secret` gives for the container behind `current`: the
+/// same derivation with the same salt and parameters, as `PRAGMA rekey`
+/// wants it - without the salt, which a rekey leaves alone.
+pub fn rekey_literal(path: &Path, lock: Option<&File>, current: &Key, new_secret: &str) -> Result<Zeroizing<String>> {
+    match current.kdf {
+        Kdf::Pbkdf2 => Ok(Zeroizing::new(new_secret.to_string())),
+        Kdf::Argon2id(params) => {
+            let salt = read_salt(path, lock)?.context("the container has no salt")?;
+            if kdf::classify(&salt) != kdf::SaltKind::Argon2id(params) {
+                bail!("{} changed underneath this command", path.display());
+            }
+            Ok(kdf::raw_key_literal(&*kdf::derive(new_secret, &salt, params)?, None))
+        }
+    }
 }
 
 /// How the mount daemon's connection locks the container (`--locking`).
@@ -423,7 +633,7 @@ fn open_db_with(path: &Path, password: &str, readonly: bool, exclusive: bool) ->
 run `coffer backup` on the machine where it is mounted, which goes through the running mount.",
             path.display()
         ),
-        Err(_) => bail!("wrong password, or the file is not a coffer container"),
+        Err(_) => return Err(anyhow::Error::new(WrongKey)),
     };
     // A container written by a newer coffer is refused with a clear message
     // rather than misread. The one version below this one is upgraded
@@ -617,6 +827,186 @@ mod tests {
         let path = dir.path().join("t.coffer");
         create_container(&path, "test-password", 0).unwrap();
         (dir, path)
+    }
+
+    /// Small Argon2id parameters, so the tests that derive keys stay quick.
+    const FAST: kdf::Argon2Params = kdf::Argon2Params { memory_log2: kdf::MIN_MEMORY_LOG2, passes: 1, lanes: 1 };
+
+    fn argon_container(secret: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.coffer");
+        let key = Key::for_new_container(secret, Kdf::Argon2id(FAST)).unwrap();
+        create_container(&path, &key, 0).unwrap();
+        (dir, path)
+    }
+
+    /// A PBKDF2 container whose salt is `salt` - what an older container
+    /// looks like on the rare occasion its random salt begins with the
+    /// format 3 magic. Only what `open_db` reads: the meta table.
+    fn pbkdf2_container_with_salt(dir: &tempfile::TempDir, secret: &str, salt: &[u8; kdf::SALT_LEN]) -> std::path::PathBuf {
+        let path = dir.path().join("salted.coffer");
+        let con = Connection::open(&path).unwrap();
+        con.execute_batch(&pragma_key_sql("key", secret)).unwrap();
+        let hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+        con.execute_batch(&format!("PRAGMA cipher_salt = \"x'{hex}'\";")).unwrap();
+        con.execute_batch(
+            "PRAGMA cipher_page_size = 4096;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO meta VALUES ('schema_version', '2');",
+        )
+        .unwrap();
+        drop(con);
+        assert_eq!(read_salt(&path, None).unwrap().unwrap(), *salt, "the test container must really carry that salt");
+        path
+    }
+
+    #[test]
+    fn a_new_container_is_keyed_through_argon2id() {
+        let (_dir, path) = argon_container("the right secret");
+        let salt = read_salt(&path, None).unwrap().expect("a container starts with its salt");
+        assert_eq!(kdf::classify(&salt), kdf::SaltKind::Argon2id(FAST), "the salt carries the parameters");
+
+        let candidates = unlock(&path, None, "the right secret").unwrap();
+        let kinds: Vec<Kdf> = candidates.iter().map(|k| k.kdf).collect();
+        assert_eq!(kinds, [Kdf::Argon2id(FAST), Kdf::Pbkdf2], "Argon2id first, PBKDF2 behind it");
+        let (con, key) = open_container(&path, &candidates, true).unwrap();
+        assert_eq!(key.kdf, Kdf::Argon2id(FAST));
+        assert_eq!(schema_version(&con).as_deref(), Some(SCHEMA_VERSION), "the tables are the format 2 tables");
+        drop(con);
+
+        // The passphrase itself must not open it: that would mean
+        // SQLCipher ran PBKDF2 over it and Argon2id protected nothing.
+        assert!(open_db(&path, "the right secret", true).unwrap_err().is::<WrongKey>());
+
+        let wrong = unlock(&path, None, "not the secret").unwrap();
+        let err = open_container(&path, &wrong, true).unwrap_err();
+        assert!(err.is::<WrongKey>(), "{err:#}");
+    }
+
+    #[test]
+    fn a_pbkdf2_container_opens_as_before() {
+        let (_dir, path) = temp_container();
+        let salt = read_salt(&path, None).unwrap().unwrap();
+        assert_eq!(kdf::classify(&salt), kdf::SaltKind::Plain);
+        let candidates = unlock(&path, None, "test-password").unwrap();
+        assert_eq!(candidates.iter().map(|k| k.kdf).collect::<Vec<_>>(), [Kdf::Pbkdf2]);
+        let (_, key) = open_container(&path, &candidates, false).unwrap();
+        assert_eq!(key.kdf, Kdf::Pbkdf2);
+        assert_eq!(&**key, "test-password", "the literal is the passphrase, untouched");
+        assert!(open_container(&path, &unlock(&path, None, "nope").unwrap(), true).unwrap_err().is::<WrongKey>());
+    }
+
+    /// One PBKDF2 container in four billion has a random salt that starts
+    /// like a format 3 salt. It must keep opening - through the second
+    /// candidate, after the Argon2id key did not fit.
+    #[test]
+    fn a_pbkdf2_container_with_a_format_3_looking_salt_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let salt = FAST.new_salt().unwrap();
+        let path = pbkdf2_container_with_salt(&dir, "old secret", &salt);
+
+        let candidates = unlock(&path, None, "old secret").unwrap();
+        assert_eq!(candidates.iter().map(|k| k.kdf).collect::<Vec<_>>(), [Kdf::Argon2id(FAST), Kdf::Pbkdf2]);
+        let (_, key) = open_container(&path, &candidates, true).unwrap();
+        assert_eq!(key.kdf, Kdf::Pbkdf2, "opened by falling back");
+        assert!(open_container(&path, &unlock(&path, None, "wrong").unwrap(), true).unwrap_err().is::<WrongKey>());
+    }
+
+    /// The magic with parameters this version cannot do: either a newer
+    /// coffer's container, or again a PBKDF2 one by chance. The second
+    /// still opens; the first fails with a message that says what it is.
+    #[test]
+    fn unknown_parameters_fall_back_and_explain_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut salt = FAST.new_salt().unwrap();
+        salt[4] = kdf::MAX_MEMORY_LOG2 + 5;
+        assert_eq!(kdf::classify(&salt), kdf::SaltKind::Unsupported);
+        let path = pbkdf2_container_with_salt(&dir, "old secret", &salt);
+
+        let candidates = unlock(&path, None, "old secret").unwrap();
+        assert_eq!(candidates.iter().map(|k| k.kdf).collect::<Vec<_>>(), [Kdf::Pbkdf2], "no Argon2id run on unknown parameters");
+        assert_eq!(open_container(&path, &candidates, true).unwrap().1.kdf, Kdf::Pbkdf2);
+
+        let err = open_container(&path, &unlock(&path, None, "wrong").unwrap(), true).unwrap_err();
+        assert!(format!("{err:#}").contains("newer coffer"), "{err:#}");
+    }
+
+    /// `passwd` on a format 3 container: the same salt and parameters, a
+    /// new key - and the old one gone.
+    #[test]
+    fn rekeying_an_argon2id_container_keeps_its_salt() {
+        let (_dir, path) = argon_container("first secret");
+        let salt_before = read_salt(&path, None).unwrap().unwrap();
+        {
+            let candidates = unlock(&path, None, "first secret").unwrap();
+            let (con, key) = open_container(&path, &candidates, false).unwrap();
+            con.execute("INSERT INTO meta (key, value) VALUES ('marker', 'kept')", []).unwrap();
+            let literal = rekey_literal(&path, None, key, "second secret").unwrap();
+            assert_eq!(literal.len(), 2 * kdf::KEY_LEN + 3, "a rekey literal carries no salt");
+            con.execute_batch(&pragma_key_sql("rekey", &literal)).unwrap();
+            assert_eq!(key.rekey_form().len(), 2 * kdf::KEY_LEN + 3);
+            assert!(key.starts_with(&key.rekey_form()[..2 + 2 * kdf::KEY_LEN]), "rekey_form is the key without its salt");
+        }
+        assert_eq!(read_salt(&path, None).unwrap().unwrap(), salt_before);
+
+        let candidates = unlock(&path, None, "second secret").unwrap();
+        let (con, key) = open_container(&path, &candidates, true).unwrap();
+        assert_eq!(key.kdf, Kdf::Argon2id(FAST));
+        let marker: String = con.query_row("SELECT value FROM meta WHERE key='marker'", [], |r| r.get(0)).unwrap();
+        assert_eq!(marker, "kept");
+        drop(con);
+        assert!(open_container(&path, &unlock(&path, None, "first secret").unwrap(), true).unwrap_err().is::<WrongKey>());
+    }
+
+    /// A PBKDF2 rekey literal is the new passphrase itself, and putting the
+    /// old key back (what `passwd` does when the new one fails to verify)
+    /// works for both kinds.
+    #[test]
+    fn a_rekey_can_be_undone_with_rekey_form() {
+        for argon in [false, true] {
+            let (_dir, path) = if argon { argon_container("test-password") } else { temp_container() };
+            let candidates = unlock(&path, None, "test-password").unwrap();
+            let (con, key) = open_container(&path, &candidates, false).unwrap();
+            let literal = rekey_literal(&path, None, key, "something else").unwrap();
+            if !argon {
+                assert_eq!(&**literal, "something else");
+            }
+            con.execute_batch(&pragma_key_sql("rekey", &literal)).unwrap();
+            con.execute_batch(&pragma_key_sql("rekey", &key.rekey_form())).unwrap();
+            drop(con);
+            let again = unlock(&path, None, "test-password").unwrap();
+            assert_eq!(open_container(&path, &again, true).unwrap().1.kdf, key.kdf, "argon={argon}");
+        }
+    }
+
+    #[test]
+    fn the_salt_is_read_the_same_through_a_lock_and_by_path() {
+        let (dir, path) = argon_container("s");
+        let lock = lock_exclusive(&path).unwrap();
+        assert_eq!(read_salt(&path, Some(&lock)).unwrap(), read_salt(&path, None).unwrap());
+        drop(lock);
+        let short = dir.path().join("short");
+        std::fs::write(&short, b"tiny").unwrap();
+        assert_eq!(read_salt(&short, None).unwrap(), None, "a file too short to have a salt has none");
+        assert!(read_salt(&dir.path().join("missing"), None).is_err());
+        // ... and is then simply not a container.
+        let candidates = unlock(&short, None, "s").unwrap();
+        assert_eq!(candidates.iter().map(|k| k.kdf).collect::<Vec<_>>(), [Kdf::Pbkdf2]);
+    }
+
+    /// The cost of one password guess, as README, REFERENCE and the man
+    /// page quote it: coffer sets no KDF parameters of its own, so these
+    /// are whatever the bundled SQLCipher defaults to. A version that
+    /// changed them would also stop opening existing containers; this
+    /// fails first, and says why.
+    #[test]
+    fn key_derivation_is_the_documented_sqlcipher_default() {
+        let (_dir, path) = temp_container();
+        let con = open_db(&path, "test-password", true).unwrap();
+        let pragma = |name: &str| con.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(pragma("kdf_iter"), "256000");
+        assert_eq!(pragma("cipher_kdf_algorithm"), "PBKDF2_HMAC_SHA512");
+        assert_eq!(pragma("cipher_hmac_algorithm"), "HMAC_SHA512");
     }
 
     /// The xattrs_gc trigger is what keeps an older coffer - one that does

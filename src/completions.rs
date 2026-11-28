@@ -15,6 +15,7 @@ const ALIAS_FIRST: &[(&str, &str)] = &[
     ("passwd", "files"),
     ("info", "files"),
     ("compact", "files"),
+    ("upgrade", "files"),
     ("umount", "dirs"),
     ("remove", ""),
 ];
@@ -261,7 +262,7 @@ mod tests {
     fn fish_builds_on_clap() {
         let script = generate(Shell::Fish, &mut cli());
         assert!(script.contains("function __fish_coffer_using_subcommand"), "clap renamed its helper");
-        assert!(script.contains("__fish_coffer_using_subcommand mount check backup passwd info compact umount; and"));
+        assert!(script.contains("__fish_coffer_using_subcommand mount check backup passwd info compact upgrade umount; and"));
         assert!(script.contains("__fish_coffer_using_subcommand remove; and __fish_coffer_no_argument_yet\" -f"));
     }
 
