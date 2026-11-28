@@ -80,7 +80,10 @@ for id in "${TARGET_IDS[@]}"; do
             printf "testpass\ntestpass\n" | coffer create /root/vault.coffer
             printf "testpass\n" | coffer mount /root/vault.coffer /root/mnt --foreground &
             MOUNT_PID=$!
-            sleep 1
+            # Not a fixed sleep: deriving the key takes a moment, and a write
+            # that came too early would land in the empty directory and pass.
+            for _ in $(seq 1 300); do grep -q " /root/mnt .* - fuse coffer " /proc/self/mountinfo && break; sleep 0.2; done
+            grep -q " /root/mnt .* - fuse coffer " /proc/self/mountinfo
             echo "hello from container test" > /root/mnt/f.txt
             cat /root/mnt/f.txt
             grep -q "hello from container test" /root/mnt/f.txt
