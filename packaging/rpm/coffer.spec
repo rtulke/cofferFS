@@ -14,7 +14,7 @@
 # "Source packages" workflow builds and smoke-tests this file on Fedora and
 # EL whenever it changes and on every release tag.
 
-%global commit a96bd42cd2cf9192ffb7fc629bcdb7eda4133b1b
+%global commit 7ee84fd8f6a0d0fcda6cbde3fb23230048eca80f
 %global shortcommit %(c=%{commit}; echo ${c:0:7})
 # The release profile strips the binary (Cargo.toml), so find-debuginfo has
 # nothing to extract and EL's rpmbuild aborts on the empty debug source
@@ -22,7 +22,7 @@
 %global debug_package %{nil}
 
 Name:           coffer
-Version:        0.2.2
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Growable, user-mountable encrypted single-file containers
 
@@ -77,6 +77,13 @@ cargo test --release --locked
 %{_datadir}/fish/vendor_completions.d/coffer.fish
 
 %changelog
+* Sun Nov 29 2026 Robert Tulke <rt@debian.sh> - 0.3.0-1
+- Container keys are derived with Argon2id (container format 3); `coffer
+  upgrade` moves existing containers over on a verified copy. Optional
+  keyfile as a second factor, warning for weak passwords. Containers
+  made by this version need 0.3.0 or newer unless created with
+  --kdf pbkdf2
+
 * Wed Nov 18 2026 Robert Tulke <rt@debian.sh> - 0.2.2-1
 - The mount daemon unmounts on SIGTERM, SIGINT and SIGHUP, and mount
   clears a dead mount left behind by a killed daemon; SQLCipher 4.20.0

@@ -9,7 +9,7 @@
 # changes and on every release tag.
 
 pkgname=coffer
-pkgver=0.2.2
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Growable, user-mountable encrypted single-file containers (SQLCipher + FUSE)"
 arch=('x86_64' 'aarch64')
@@ -27,9 +27,9 @@ makedepends=('rust' 'perl')
 # !debug: the release profile strips the binary, so the debug split package
 # would be empty.
 options=('!lto' '!debug')
-_commit=a96bd42cd2cf9192ffb7fc629bcdb7eda4133b1b
+_commit=7ee84fd8f6a0d0fcda6cbde3fb23230048eca80f
 source=("cofferFS-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('354f57657983127df5983eb8b28507399389efd186081636e0797d2480aa3ce6')
+sha256sums=('e98aea3e0c482071240f80bb4bf2792fb1664c226ac854f0374ee7cf762eb884')
 
 prepare() {
     cd "cofferFS-$pkgver"
