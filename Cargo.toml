@@ -54,7 +54,7 @@ clap_complete = "4.6.6"
 # (a different SONAME per distro generation) and printed a spurious
 # "fuse: warning: library too old" on distros with libfuse < 3.17,
 # because fuser hands fuse_session_new() an ops struct sized for 3.17.
-fuser = "0.18.0"
+fuser = "0.19.0"
 hmac = "0.13.0"
 libc = "0.2.189"
 nix = { version = "0.32.0", features = ["fs"] }
